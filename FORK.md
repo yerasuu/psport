@@ -26,23 +26,25 @@ commit up to it was read; what was not ported yet waits as a task. Last reviewed
   version report and `sceNpLookupNpId`, and its seamless co-op (BBSC: its game code, the online
   module's relay, signaling and summon broker changes, the image-ready call, event filter and overlay
   line, the launcher switch and the local game server; rows below), except BBSC's animated title card
-  and Discord status. Reviewed up to `0fc2921c45` (0.7, 2026-10-29, one commit read by behaviour area): its
+  and Discord status. Reviewed up to `0fc2921c45` (0.7, 2026-10-29, one commit read by behaviour area; nothing newer on
+  `master` or `testing` on 2026-11-29): its
   online stack is shadPS4 v0.20's copied whole and its The Hunter's Dream client derives from bbhost
   (GPL-3.0-or-later); neither is taken.
-- SrShadowy's fork (SrShadowy/bloodborne_pc, GPL-2.0-or-later): reviewed up to `0b96acfc50` (2026-10-26) and its
-  `testing` branch `d390bb20db` (2026-10-27).
+- SrShadowy's fork (SrShadowy/bloodborne_pc, GPL-2.0-or-later): reviewed up to `9fa09dea48` (2026-11-18) and its
+  `testing` branch `7a4d38c675` (2026-11-28), read on 2026-11-29. The Hunter's Dream and Yharnam Together code,
+  `recorder_rest.h` (bbhost-derived), `catalog.json` and `shader_recipes.bin` are not taken.
 - Teefpyre's fork (Teefpyre/bloodborne_pc-LinuxBBSCFix, GPL-2.0-or-later): reviewed up to `b6328ee031` (2026-10-20).
 - willl03's fork (willl03/bloodborne_pc, GPL-2.0 per its LICENSE file): reviewed up to `ed844f895c` (2026-10-25,
   0.6.6-dev-net.2): 108 of its 112 commits over bbport 0.6 are SrShadowy's; its own four are the BBSC co-op relay
   by online id (waits for the owner's decision) and the dispatch of BBSC packets past 0x22 (ported, row below).
-- Supermedo's fork (Supermedo/bloodborne_pc, branch `windows`, GPL-2.0-or-later): reviewed up to `ff42e28bbd` (2026-10-28), per
+- Supermedo's fork (Supermedo/bloodborne_pc, branch `windows`, GPL-2.0-or-later): reviewed up to `6085365d14` (2026-11-13, release 1.9.8.6), per
   commit, the Windows port above all; the rows below name what was ported. Its `thd/` and bbbridge
   (GPL-3.0) and `dlss_bridge` (MIT) are not taken.
 - Mrsuss60's fork (Mrsuss60/bloodborne_pc_windows_port, GPL-2.0, README "v2 or later", with menu-pointer
-  code from bbhost (GPL-3.0-or-later) that is never taken): reviewed up to `f8f450b19f` (2026-10-28), 137 commits,
-  the diffs of 11 of them read and the rest by subject and file list.
-- AnyPS5 (boykopovar/AnyPS5, GPL-2.0-only): classified by cluster up to `aaccd0ba39` (2026-10-29), no diff read: about
-  5100 commits since `5b59fbc` (2026-10-21), of which 230 were read by subject and message; it is now a PS5
+  code from bbhost (GPL-3.0-or-later) that is never taken): reviewed up to `52a319b9c2` (2026-11-25), 178 commits,
+  the diffs of 11 of the first 137 read and the rest by subject and file list.
+- AnyPS5 (boykopovar/AnyPS5, GPL-2.0-only): classified by cluster up to `1341e2228e` (2026-11-30), no diff read: about
+  32000 commits since `aaccd0ba39`, of which about 70 were read by message and debt notes; it is now a PS5
   relinker, so every behaviour taken is confirmed on PS4 firmware. Only behaviour is taken from it,
   confirmed on the firmware and written natively, as the native `gpu/ngs2/` and `gpu/audiodec/` are; the
   libSceNgs2 port once taken from it as code (`gpu/ngs2_anyps5/`, GPL-2.0-only) was retired once the
@@ -50,7 +52,8 @@ commit up to it was read; what was not ported yet waits as a task. Last reviewed
 - shadPS4: `b4e7ae7` (2026-10-02), the vendored commit in `gpu/VENDOR.txt`, plus the recompiler
   fixes backported after it that the same file lists. The code ported or written from shadPS4
   outside `gpu/shadps4/` (libSceFiber, libSceFont, Videodec2, the per-NID tables, Audio3d, memory
-  pools) follows `3a9f572`, as its rows say. Reviewed up to `0614ce324b` (2026-10-28).
+  pools) follows `3a9f572`, as its rows say. Reviewed up to `a575ac2843` (2026-11-29): the 117 commits since `0614ce324b`; what was
+  ported is in the kb #1760, #1761 and #1762 rows, and `gpu/VENDOR.txt` lists what was left out.
 
 ### Ported from bbport
 
