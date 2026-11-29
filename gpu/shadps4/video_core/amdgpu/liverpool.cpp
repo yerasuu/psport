@@ -538,7 +538,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // end-of-pipe event), instead of when that work is recorded.
     // psport: a timestamp without an interrupt: the GPU's own clock at the end of the pipe.
     if (eop.data_sel.Value() == DataSelect::GpuClock64 &&
-        eop.int_sel.Value() == InterruptSelect::None &&
+        !RaisesInterrupt(eop.int_sel.Value()) &&
         rasterizer.WriteTimestampOnGpu(reinterpret_cast<VAddr>(eop.Address<u8>()), true)) {
         PsStats::g_eop_written.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -551,12 +551,11 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // CPU then, it landed after the GPU's later labels to the same address and set it back.
     if ((eop.data_sel.Value() == DataSelect::Data32Low ||
          eop.data_sel.Value() == DataSelect::Data64) &&
-        (eop.int_sel.Value() == InterruptSelect::None ||
-         eop.int_sel.Value() == InterruptSelect::IrqWhenWriteConfirm) &&
+        eop.int_sel.Value() != InterruptSelect::IrqOnly &&
         rasterizer.WriteLabelOnGpu(reinterpret_cast<VAddr>(eop.Address<u8>()), value,
                                    eop.data_sel.Value() == DataSelect::Data32Low ? 4 : 8)) {
         PsStats::g_eop_written.fetch_add(1, std::memory_order_relaxed);
-        if (eop.int_sel.Value() != InterruptSelect::None) {
+        if (RaisesInterrupt(eop.int_sel.Value())) {
             rasterizer.SignalAfterGpu(
                 [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
         }
@@ -607,11 +606,11 @@ bool IsDmaDataSupported(const PM4DmaData& dma_data) {
 void CheckEop(const PM4CmdEventWriteEop& eop) {
     const auto data_sel = eop.data_sel.Value();
     const auto int_sel = eop.int_sel.Value();
-    if (data_sel > DataSelect::PerfCounter || int_sel == InterruptSelect::IrqUndocumented ||
+    if (data_sel > DataSelect::PerfCounter ||
         (int_sel == InterruptSelect::IrqOnly && data_sel != DataSelect::None)) [[unlikely]] {
         Pm4Faults::Note(Pm4Faults::Kind::Unsupported, u32(PM4ItOpcode::EventWriteEop),
-                        "data_sel %u, int_sel %u: data_sel above 4 writes nothing, int_sel 1 to 3 "
-                        "raise the interrupt",
+                        "data_sel %u, int_sel %u: data_sel above 4 writes nothing, int_sel 1 "
+                        "writes the data and raises the interrupt",
                         u32(data_sel), u32(int_sel));
     }
 }
@@ -621,10 +620,10 @@ void CheckReleaseMem(const PM4CmdReleaseMem& release) {
     const auto int_sel = release.int_sel.Value();
     if (data_sel == DataSelect::None || data_sel > DataSelect::GdsMemStore ||
         int_sel == InterruptSelect::IrqOnly ||
-        int_sel > InterruptSelect::IrqUndocumented) [[unlikely]] {
+        int_sel > InterruptSelect::DataAfterWriteConfirm) [[unlikely]] {
         Pm4Faults::Note(Pm4Faults::Kind::Unsupported, u32(PM4ItOpcode::ReleaseMem),
                         "data_sel %u, int_sel %u: data_sel 0 or above 5 writes nothing, int_sel 1 "
-                        "to 3 raise the interrupt, above 3 none",
+                        "writes the data and raises the interrupt, above 3 none",
                         u32(data_sel), u32(int_sel));
     }
 }
@@ -3091,7 +3090,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 rasterizer && rm->data_sel.Value() != DataSelect::GdsMemStore) {
                 rasterizer->ProcessDownloadImages();
                 if (rm->data_sel.Value() == DataSelect::GpuClock64 &&
-                    rm->int_sel.Value() == InterruptSelect::None &&
+                    !RaisesInterrupt(rm->int_sel.Value()) &&
                     rasterizer->WriteTimestampOnGpu(rm->Address<VAddr>(), true)) {
                     break;
                 }
@@ -3105,7 +3104,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                         rm->data_sel.Value() == DataSelect::Data32Low ? rm->DataDWord()
                                                                       : rm->DataQWord(),
                         rm->data_sel.Value() == DataSelect::Data32Low ? 4 : 8)) {
-                    if (rm->int_sel.Value() != InterruptSelect::None) {
+                    if (RaisesInterrupt(rm->int_sel.Value())) {
                         rasterizer->SignalAfterGpu([pipe_id = queue.pipe_id] {
                             Platform::IrqC::Instance()->Signal(
                                 static_cast<Platform::InterruptId>(pipe_id));

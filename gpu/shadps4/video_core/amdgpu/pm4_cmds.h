@@ -334,8 +334,14 @@ enum class InterruptSelect : u32 {
     None = 0,
     IrqOnly = 1,
     IrqWhenWriteConfirm = 2,
-    IrqUndocumented = 3,
+    DataAfterWriteConfirm = 3,
 };
+
+/// psport: only int_sel 1 and 2 raise the end-of-pipe interrupt; 3 writes the data alone
+/// (Gnm's no-interrupt slot, read with rea, kb #1769).
+constexpr bool RaisesInterrupt(InterruptSelect int_sel) {
+    return int_sel == InterruptSelect::IrqOnly || int_sel == InterruptSelect::IrqWhenWriteConfirm;
+}
 
 /// psport: the GPU clock of end-of-pipe timestamps and COPY_DATA, as the CPU writes it: the PS4's
 /// counts at 100 MHz; here the host's monotonic clock in 10 ns ticks (the GPU's own timestamps are
@@ -492,17 +498,8 @@ struct PM4CmdEventWriteEop {
         }
         }
 
-        switch (int_sel.Value()) {
-        case InterruptSelect::None: {
-            // No interrupt
-            break;
-        }
-        case InterruptSelect::IrqOnly:
-        case InterruptSelect::IrqWhenWriteConfirm:
-        case InterruptSelect::IrqUndocumented: {
+        if (RaisesInterrupt(int_sel.Value())) {
             signal_irq();
-            break;
-        }
         }
     }
 };
@@ -981,17 +978,8 @@ struct PM4CmdReleaseMem {
         }
         }
 
-        switch (int_sel.Value()) {
-        case InterruptSelect::None: {
-            // No interrupt
-            break;
-        }
-        case InterruptSelect::IrqOnly:
-        case InterruptSelect::IrqUndocumented:
-        case InterruptSelect::IrqWhenWriteConfirm: {
+        if (RaisesInterrupt(int_sel.Value())) {
             signal_irq();
-            break;
-        }
         }
     }
 };
