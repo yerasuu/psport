@@ -19,6 +19,7 @@
 #define TROPHY_INVALID ((int32_t)0x80551604)
 #define TROPHY_OUT_OF_MEMORY ((int32_t)0x80551603)
 #define TROPHY_INSUFFICIENT_BUFFER ((int32_t)0x80551605)
+#define TROPHY_ABORTED ((int32_t)0x80551607)
 #define TROPHY_INVALID_HANDLE ((int32_t)0x80551608)
 #define TROPHY_INVALID_CONTEXT ((int32_t)0x80551609)
 #define TROPHY_INVALID_TROPHY_ID ((int32_t)0x8055160A)
@@ -89,6 +90,8 @@ typedef struct {
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static TrophyContext *s_p_contexts[C_CONTEXTS_MAX];
+static int32_t *s_p_aborted_handles;
+static size_t s_c_aborted_handles, s_c_aborted_capacity;
 
 static int32_t new_object(uint32_t kind, int32_t *p_out_id) {
     const int64_t h_object=np_object_create(kind);
@@ -99,6 +102,18 @@ static int32_t new_object(uint32_t kind, int32_t *p_out_id) {
 static int32_t check(int32_t h_context, int32_t h_handle) {
     if (!np_object_exists(NP_TROPHY_CONTEXT,h_context)) return TROPHY_INVALID_CONTEXT;
     return np_object_exists(NP_TROPHY_HANDLE,h_handle) ? 0 : TROPHY_INVALID_HANDLE;
+}
+/* Under s_lock. */
+static bool is_aborted(int32_t h_handle) {
+    for (size_t i = 0; i < s_c_aborted_handles; ++i)
+        if (s_p_aborted_handles[i] == h_handle) return true;
+    return false;
+}
+/* The service answers an aborted handle with TROPHY_ABORTED in RegisterContext, GetGameIcon and
+ * GetTrophyUnlockState only (kb #1768); the other calls keep serving it. */
+static int32_t check_not_aborted(int32_t h_context, int32_t h_handle) {
+    const int32_t result = check(h_context, h_handle);
+    return !result && is_aborted(h_handle) ? TROPHY_ABORTED : result;
 }
 static TrophyContext **find_context(int32_t h_context) {
     for (size_t i = 0; i < C_CONTEXTS_MAX; ++i)
@@ -311,11 +326,37 @@ static ABI int32_t trophy_destroy_context(int32_t h_context) {
     return np_object_delete(NP_TROPHY_CONTEXT,h_context) ? 0 : TROPHY_INVALID_CONTEXT;
 }
 static ABI int32_t trophy_destroy_handle(int32_t h_handle) {
+    pthread_mutex_lock(&s_lock);
+    for (size_t i = 0; i < s_c_aborted_handles; ++i)
+        if (s_p_aborted_handles[i] == h_handle) {
+            s_p_aborted_handles[i] = s_p_aborted_handles[--s_c_aborted_handles];
+            break;
+        }
+    pthread_mutex_unlock(&s_lock);
     return np_object_delete(NP_TROPHY_HANDLE,h_handle) ? 0 : TROPHY_INVALID_HANDLE;
 }
-/* Every call on a handle completes before it returns, so an abort finds nothing in progress. */
+/* Every call on a handle completes before it returns, so an abort finds nothing in progress; it only
+ * marks the handle, which stays allocated until DestroyHandle. Handles are the process's, so one that
+ * exists is the calling context's. */
 static ABI int32_t trophy_abort_handle(int32_t h_handle) {
-    return np_object_exists(NP_TROPHY_HANDLE,h_handle) ? 0 : TROPHY_INVALID_HANDLE;
+    if (!np_object_exists(NP_TROPHY_HANDLE,h_handle)) return TROPHY_INVALID_HANDLE;
+    pthread_mutex_lock(&s_lock);
+    int32_t result = 0;
+    if (!is_aborted(h_handle)) {
+        if (s_c_aborted_handles == s_c_aborted_capacity) {
+            const size_t c_grown = s_c_aborted_capacity ? s_c_aborted_capacity * 2 : 8;
+            int32_t *p_grown = realloc(s_p_aborted_handles, c_grown * sizeof(*p_grown));
+            if (p_grown) {
+                s_p_aborted_handles = p_grown;
+                s_c_aborted_capacity = c_grown;
+            }
+        }
+        if (s_c_aborted_handles < s_c_aborted_capacity) s_p_aborted_handles[s_c_aborted_handles++] = h_handle;
+        else result = TROPHY_OUT_OF_MEMORY;
+    }
+    pthread_mutex_unlock(&s_lock);
+    printf("Runtime: NpTrophy: handle %d %s\n", h_handle, result ? "could not be marked aborted: out of memory" : "aborted");
+    return result;
 }
 
 /* Loads the pack of the context's service label and the user's unlocks. A title without a pack the
@@ -367,7 +408,7 @@ static void register_pack(TrophyContext *p_context) {
 static ABI int32_t trophy_register(int32_t h_context, int32_t h_handle, uint64_t options) {
     if (options) return TROPHY_INVALID;
     pthread_mutex_lock(&s_lock);
-    int32_t result = check(h_context, h_handle);
+    int32_t result = check_not_aborted(h_context, h_handle);
     TrophyContext **pp_context = result ? NULL : find_context(h_context);
     if (!result && !pp_context) result = TROPHY_INVALID_CONTEXT;
     if (!result && (*pp_context)->is_registered) result = TROPHY_ALREADY_REGISTERED;
@@ -501,14 +542,19 @@ static ABI int32_t trophy_info(int32_t ctx,int32_t h_handle,int32_t id,void *p_o
     pthread_mutex_unlock(&s_lock);
     return result;
 }
+/* The library's own checks come first, in the firmware's order (kb #1768); only both outputs missing is
+ * refused there, so either one alone is filled. */
 static ABI int32_t trophy_unlock_state(int32_t ctx,int32_t h_handle,uint32_t *p_flags,uint32_t *p_count) {
-    if (!p_flags || !p_count) return TROPHY_INVALID;
+    if (ctx == -1) return TROPHY_INVALID_CONTEXT;
+    if (h_handle == -1) return TROPHY_INVALID_HANDLE;
+    if (!p_flags && !p_count) return TROPHY_INVALID;
     pthread_mutex_lock(&s_lock);
     TrophyContext *p_context = NULL;
-    const int32_t result = find_registered(ctx, h_handle, &p_context);
+    int32_t result = check_not_aborted(ctx, h_handle);
+    if (!result) result = find_registered(ctx, h_handle, &p_context);
     if (!result) {
-        memcpy(p_flags, p_context->unlocked, sizeof(p_context->unlocked));
-        *p_count = count_trophies(p_context);
+        if (p_flags) memcpy(p_flags, p_context->unlocked, sizeof(p_context->unlocked));
+        if (p_count) *p_count = count_trophies(p_context);
     }
     pthread_mutex_unlock(&s_lock);
     return result;
@@ -531,7 +577,8 @@ static ABI int32_t trophy_game_icon(int32_t h_context, int32_t h_handle, void *p
     if (!p_cb_icon) return TROPHY_INVALID;
     pthread_mutex_lock(&s_lock);
     TrophyContext *p_context = NULL;
-    int32_t result = find_registered(h_context, h_handle, &p_context);
+    int32_t result = check_not_aborted(h_context, h_handle);
+    if (!result) result = find_registered(h_context, h_handle, &p_context);
     if (!result) {
         char sz_icon[16];
         snprintf(sz_icon, sizeof(sz_icon), "ICON0_%02d.PNG", runtime_system_language());

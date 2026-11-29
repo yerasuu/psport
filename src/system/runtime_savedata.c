@@ -31,22 +31,25 @@
 #define ERR_ARGUMENT_TOO_LARGE ((int32_t)0x809F8007)
 #define CB_MAX_PARAM 0x1C800
 #define MODE_RDONLY 1
+#define MODE_RDWR 2
 #define MODE_CREATE 4
 #define MODE_COPY_ICON 16
 #define MODE_CREATE2 32
+#define MIN_CREATE_BLOCKS 96
 #define MEMORY_SET_PARAM 1
 #define SLOTS 16
 
 typedef struct { char data[10]; char pad[6]; } TitleId;
 typedef struct { char data[32]; } DirName;
 typedef struct { char data[16]; } MountPoint;
+typedef struct { char data[65]; char pad[15]; } Fingerprint;
 typedef struct {
     char title[128], subtitle[128], detail[1024];
     uint32_t user_param; int32_t pad;
     int64_t mtime;
     uint8_t reserved[32];
 } Param;
-typedef struct { int32_t user; int32_t pad; const TitleId *p_title; const DirName *p_dir; const void *p_fingerprint;
+typedef struct { int32_t user; int32_t pad; const TitleId *p_title; const DirName *p_dir; const Fingerprint *p_fingerprint;
                  uint64_t blocks; uint32_t mode; uint8_t reserved[32]; } Mount1;
 typedef struct { int32_t user; int32_t pad; const DirName *p_dir; uint64_t blocks; uint32_t mode;
                  uint8_t reserved[32]; int32_t pad2; } Mount2;
@@ -70,6 +73,7 @@ typedef struct { int32_t user; int32_t pad; const MemoryData *p_data; const Para
                  uint32_t c_data, slot; uint8_t reserved[24]; } MemorySet2;
 _Static_assert(sizeof(Param)==1328,"OrbisSaveDataParam layout");
 _Static_assert(sizeof(Mount1)==80 && sizeof(Mount2)==64,"OrbisSaveDataMount layouts");
+_Static_assert(sizeof(Fingerprint)==80,"OrbisSaveDataFingerprint layout");
 _Static_assert(sizeof(MountResult)==64,"OrbisSaveDataMountResult layout");
 _Static_assert(sizeof(SearchCond)==64 && sizeof(SearchResult)==56,"dir name search layouts");
 _Static_assert(sizeof(Event)==104,"OrbisSaveDataEvent layout");
@@ -86,7 +90,7 @@ static struct { int used; int32_t user; TitleId title; DirName dir; uint64_t c_b
 static Event s_events[SLOTS];
 static size_t s_c_events;
 static struct { char sz_dir[640]; uint64_t cb_memory; } s_memories[SLOTS];
-static size_t s_c_mounts_done, s_c_memory_writes;
+static size_t s_c_mounts_done, s_c_memory_writes, s_c_rejected;
 
 void runtime_savedata_configure(const char *sz_title) {
     if (sz_title && *sz_title) snprintf(s_sz_title_id,sizeof(s_sz_title_id),"%s",sz_title);
@@ -108,6 +112,64 @@ static int valid_name(const char *sz_name, size_t max) {
     if (!cb_name || cb_name==max) return 0;
     for (size_t i=0;i<cb_name;++i) if (sz_name[i]=='/' || sz_name[i]=='\\' || (sz_name[i]=='.' && (i==0 || sz_name[i-1]=='.'))) return 0;
     return 1;
+}
+static int32_t reject(const char *sz_call, const char *sz_reason, int32_t result) {
+    __atomic_fetch_add(&s_c_rejected,1,__ATOMIC_RELAXED);
+    printf("Runtime: %s rejected: %s (0x%08X)\n",sz_call,sz_reason,(unsigned)result);
+    return result;
+}
+static int is_zero(const void *p_bytes, size_t cb_bytes) {
+    const uint8_t *p_byte=p_bytes;
+    for (size_t i=0;i<cb_bytes;++i) if (p_byte[i]) return 0;
+    return 1;
+}
+static int is_title_id(const TitleId *p_title) {
+    for (int i=0;i<4;++i) if (p_title->data[i]<'A' || p_title->data[i]>'Z') return 0;
+    for (int i=4;i<9;++i) if (p_title->data[i]<'0' || p_title->data[i]>'9') return 0;
+    return !p_title->data[9] && is_zero(p_title->pad,sizeof(p_title->pad));
+}
+static int is_fingerprint(const Fingerprint *p_fingerprint) {
+    const size_t cb_fingerprint=strnlen(p_fingerprint->data,sizeof(p_fingerprint->data));
+    if (cb_fingerprint==sizeof(p_fingerprint->data)) return 0;
+    for (size_t i=0;i<cb_fingerprint;++i) {
+        const char c=p_fingerprint->data[i];
+        if (!(c>='0' && c<='9') && !(c>='a' && c<='f')) return 0;
+    }
+    return is_zero(p_fingerprint->pad,sizeof(p_fingerprint->pad));
+}
+static int is_dir_char(char c) {
+    return (c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-' || c=='.' || c=='@';
+}
+static int is_system_memory_prefix(const char *sz_name) {
+    static const char *const s_sz_names[]={"sce_sdmemory","sce_sdmemory1","sce_sdmemory2","sce_sdmemory3"};
+    const size_t cb_name=strlen(sz_name);
+    for (size_t i=0;i<sizeof(s_sz_names)/sizeof(*s_sz_names);++i)
+        if (cb_name<=strlen(s_sz_names[i]) && !memcmp(sz_name,s_sz_names[i],cb_name)) return 1;
+    return 0;
+}
+static int has_bits(uint32_t mode, uint32_t bits) { return (mode & bits)==bits; }
+/* The validator of titles built with SDK 4.50 or later, applied to every title since the older SDKs'
+ * validators have not been read (kb #1768). NULL when it accepts the mount. The read-only requirement
+ * of the system memory names is only applied to names outside the plain character set, so that a plain
+ * prefix such as "sce" keeps mounting read-write as before. */
+static const char *find_mount_mistake(const TitleId *p_title, const DirName *p_dir, const Fingerprint *p_fingerprint,
+                                      uint32_t mode, uint64_t c_blocks) {
+    if (p_title && !is_title_id(p_title)) return "title id is not 4 letters and 5 digits";
+    if (!p_dir) return "no dir name";
+    const size_t cb_dir=strnlen(p_dir->data,sizeof(p_dir->data));
+    if (!cb_dir || cb_dir==sizeof(p_dir->data)) return "dir name empty or longer than 31 characters";
+    int is_plain=1;
+    for (size_t i=0;i<cb_dir;++i) is_plain=is_plain && is_dir_char(p_dir->data[i]);
+    if (!is_plain && !is_system_memory_prefix(p_dir->data)) return "dir name outside A-Z a-z 0-9 - . @";
+    if (!is_plain && !(mode & MODE_RDONLY)) return "system memory dir name without read-only mode";
+    if (p_fingerprint && !is_fingerprint(p_fingerprint)) return "fingerprint is not up to 64 lowercase hex digits";
+    if (!mode) return "mount mode 0";
+    if ((mode & (MODE_CREATE|MODE_CREATE2)) && c_blocks<MIN_CREATE_BLOCKS) return "create with fewer than 96 blocks";
+    if (has_bits(mode,MODE_RDONLY|MODE_CREATE) || has_bits(mode,MODE_RDONLY|MODE_CREATE2) ||
+        has_bits(mode,MODE_CREATE|MODE_CREATE2) || has_bits(mode,MODE_RDONLY|MODE_RDWR))
+        return "conflicting mount mode bits";
+    if ((mode & (MODE_COPY_ICON|MODE_CREATE|MODE_CREATE2))==MODE_COPY_ICON) return "copy icon without create";
+    return NULL;
 }
 /* A whole file replaced in one rename (a crash mid-write keeps the old one). */
 static int write_atomic(const char *sz_path, const void *p_data, size_t cb_data) {
@@ -140,11 +202,12 @@ static ABI int32_t save_terminate(void) {
     if (!s_is_initialized) return ERR_NOT_INITIALIZED;
     s_is_initialized=0; return 0;
 }
-static int32_t mount(int32_t user, const char *sz_title, const DirName *p_dir, uint32_t mode, uint64_t c_blocks,
-                     MountResult *p_result) {
-    if (!s_is_initialized) return ERR_NOT_INITIALIZED;
-    if (user<0) return ERR_INVALID_USER;
-    if (!p_dir || !p_result || !valid_name(p_dir->data,sizeof(p_dir->data))) return ERR_PARAMETER;
+/* After the firmware's validator; valid_name also keeps a leading dot (".backup" is psport's) and ".."
+ * out of host paths. */
+static int32_t mount(const char *sz_call, int32_t user, const char *sz_title, const DirName *p_dir, uint32_t mode,
+                     uint64_t c_blocks, MountResult *p_result) {
+    if (!p_result) return reject(sz_call,"no result",ERR_PARAMETER);
+    if (!valid_name(p_dir->data,sizeof(p_dir->data))) return reject(sz_call,"dir name with a leading dot or \"..\"",ERR_PARAMETER);
     char sz_base[600], sz_host[640], sz_meta[680];
     root(user,sz_title,sz_base,sizeof(sz_base));
     snprintf(sz_host,sizeof(sz_host),"%s/%s",sz_base,p_dir->data);
@@ -182,13 +245,31 @@ static int32_t mount(int32_t user, const char *sz_title, const DirName *p_dir, u
            exists ? "existing" : "created",(mode & MODE_RDONLY) ? ", read-only" : "");
     return 0;
 }
+/* The firmware's validator refuses -1 and 0; lower ids stay refused since psport refused every negative id
+ * before and only ever hands out user 1. */
+static int is_logged_out(int32_t user) { return user<=0; }
 static ABI int32_t save_mount(const Mount1 *p_mount1, MountResult *p_result) {
-    if (!p_mount1) return ERR_PARAMETER;
-    return mount(p_mount1->user,p_mount1->p_title ? p_mount1->p_title->data : NULL,p_mount1->p_dir,p_mount1->mode,p_mount1->blocks,p_result);
+    static const char sz_call[]="sceSaveDataMount";
+    if (!s_is_initialized) return ERR_NOT_INITIALIZED;
+    if (!p_mount1) return reject(sz_call,"no parameter",ERR_PARAMETER);
+    if (is_logged_out(p_mount1->user)) return reject(sz_call,"user not logged in",ERR_INVALID_USER);
+    const char *sz_mistake=find_mount_mistake(p_mount1->p_title,p_mount1->p_dir,p_mount1->p_fingerprint,p_mount1->mode,
+                                              p_mount1->blocks);
+    if (!sz_mistake && !is_zero(p_mount1->reserved,sizeof(p_mount1->reserved))) sz_mistake="reserved bytes set";
+    if (!sz_mistake && !p_mount1->p_title!=!p_mount1->p_fingerprint) sz_mistake="title id and fingerprint not given together";
+    if (sz_mistake) return reject(sz_call,sz_mistake,ERR_PARAMETER);
+    return mount(sz_call,p_mount1->user,p_mount1->p_title ? p_mount1->p_title->data : NULL,p_mount1->p_dir,p_mount1->mode,
+                 p_mount1->blocks,p_result);
 }
 static ABI int32_t save_mount2(const Mount2 *p_mount2, MountResult *p_result) {
-    if (!p_mount2) return ERR_PARAMETER;
-    return mount(p_mount2->user,NULL,p_mount2->p_dir,p_mount2->mode,p_mount2->blocks,p_result);
+    static const char sz_call[]="sceSaveDataMount2";
+    if (!s_is_initialized) return ERR_NOT_INITIALIZED;
+    if (!p_mount2) return reject(sz_call,"no parameter",ERR_PARAMETER);
+    if (!is_zero(p_mount2->reserved,sizeof(p_mount2->reserved))) return reject(sz_call,"reserved bytes set",ERR_PARAMETER);
+    if (is_logged_out(p_mount2->user)) return reject(sz_call,"user not logged in",ERR_INVALID_USER);
+    const char *sz_mistake=find_mount_mistake(NULL,p_mount2->p_dir,NULL,p_mount2->mode,p_mount2->blocks);
+    if (sz_mistake) return reject(sz_call,sz_mistake,ERR_PARAMETER);
+    return mount(sz_call,p_mount2->user,NULL,p_mount2->p_dir,p_mount2->mode,p_mount2->blocks,p_result);
 }
 static int slot_of(const MountPoint *p_point) {
     if (!p_point || strncmp(p_point->data,"/savedata",9)) return -1;
@@ -566,7 +647,15 @@ static ABI int32_t save_backup(const BackupRequest *p_request) {
 }
 static ABI int32_t save_check_backup(const BackupCheck *p_check) {
     if (!s_is_initialized) return ERR_NOT_INITIALIZED;
-    if (!p_check || !p_check->p_dir || !valid_name(p_check->p_dir->data,sizeof(p_check->p_dir->data))) return ERR_PARAMETER;
+    static const char sz_call[]="sceSaveDataCheckBackupData";
+    if (!p_check) return reject(sz_call,"no parameter",ERR_PARAMETER);
+    if (!p_check->p_dir || !valid_name(p_check->p_dir->data,sizeof(p_check->p_dir->data)))
+        return reject(sz_call,"no dir name, or one the port keeps out of host paths",ERR_PARAMETER);
+    if (p_check->p_param && !is_zero(p_check->p_param->reserved,sizeof(p_check->p_param->reserved)))
+        return reject(sz_call,"reserved bytes of the param buffer set",ERR_PARAMETER);
+    if (p_check->p_title && p_check->p_title->data[0] &&
+        strncmp(p_check->p_title->data,s_sz_title_id,sizeof(p_check->p_title->data)))
+        return reject(sz_call,"backup of another title",ERR_NOT_FOUND);
     char sz_host[640], sz_meta[680];
     save_paths(p_check->user,p_check->p_title,p_check->p_dir->data,1,sz_host,sz_meta);
     if (!is_folder(sz_host)) return ERR_NOT_FOUND;
@@ -658,4 +747,4 @@ int runtime_savedata_param(int32_t user, const char *sz_title, const char *sz_di
     read_param(sz_path,p_param);
     return 0;
 }
-void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, memory writes=%zu\n",s_c_mounts_done,s_c_memory_writes); }
+void runtime_savedata_report(void) { printf("Runtime: save data mounts=%zu, rejected=%zu, memory writes=%zu\n",s_c_mounts_done,s_c_rejected,s_c_memory_writes); }
