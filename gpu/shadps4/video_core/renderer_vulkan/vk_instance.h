@@ -120,6 +120,11 @@ public:
         return features.samplerAnisotropy;
     }
 
+    /// psport: sparse residency buffers, which the sparse arena needs, can be created.
+    bool IsSparseResidencyBufferSupported() const {
+        return features.sparseBinding && features.sparseResidencyBuffer;
+    }
+
     /// Returns true if depth bounds testing is supported
     bool IsDepthBoundsSupported() const {
         return features.depthBounds;

@@ -572,23 +572,32 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
                 static_cast<unsigned long long>(instance.MaxBufferSize()),
                 static_cast<unsigned long long>((u64{1} << m_arena_page_bits) >> 20),
                 static_cast<unsigned long long>(m_c_max_arena_pages));
-    const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
-                                         instance.GetReadbackQueueFamilyIndex()};
-    const bool shared = bool(instance.GetReadbackQueue()); // as Buffer creates the arenas
-    const vk::BufferCreateInfo probe_ci = {
-        .flags =
-            vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
-        .size = u64{1} << m_arena_page_bits,
-        .usage = ARENA_USAGE | PsGuestMemory::TransformFeedbackUsage(instance),
-        .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-        .queueFamilyIndexCount = shared ? 2u : 0u,
-        .pQueueFamilyIndices = shared ? families.data() : nullptr,
-    };
-    const vk::DeviceBufferMemoryRequirements req_info = {
-        .pCreateInfo = &probe_ci,
-    };
-    const auto device = instance.GetDevice();
-    const auto reqs = device.getBufferMemoryRequirements(req_info).memoryRequirements;
+    // psport: without sparseResidencyBuffer (LayerMode then, PsGuestMemory::ChooseLayerDefault) a
+    // sparse probe buffer is an invalid request: no arena, and the blocks take 64 KiB, the sparse
+    // block size the drivers report where they have one.
+    const bool has_sparse_arena = !LayerMode() || instance.IsSparseResidencyBufferSupported();
+    vk::MemoryRequirements reqs{.alignment = 64_KB};
+    if (has_sparse_arena) {
+        const std::array<u32, 2> families = {instance.GetGraphicsQueueFamilyIndex(),
+                                             instance.GetReadbackQueueFamilyIndex()};
+        const bool shared = bool(instance.GetReadbackQueue()); // as Buffer creates the arenas
+        const vk::BufferCreateInfo probe_ci = {
+            .flags = vk::BufferCreateFlagBits::eSparseBinding |
+                     vk::BufferCreateFlagBits::eSparseResidency,
+            .size = u64{1} << m_arena_page_bits,
+            .usage = ARENA_USAGE | PsGuestMemory::TransformFeedbackUsage(instance),
+            .sharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+            .queueFamilyIndexCount = shared ? 2u : 0u,
+            .pQueueFamilyIndices = shared ? families.data() : nullptr,
+        };
+        const vk::DeviceBufferMemoryRequirements req_info = {
+            .pCreateInfo = &probe_ci,
+        };
+        reqs = instance.GetDevice().getBufferMemoryRequirements(req_info).memoryRequirements;
+    } else {
+        std::printf("Guest memory: no sparseResidencyBuffer: no sparse arena, blocks of %llu KiB\n",
+                    static_cast<unsigned long long>(reqs.alignment >> 10));
+    }
     // psport: Vulkan reports a power of two alignment, which bit_ceil keeps as it is.
     block_size = std::bit_ceil(
         Common::AlignUp(std::max<u64>(reqs.alignment, MIN_BLOCK_SIZE), reqs.alignment));
@@ -599,10 +608,17 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     group_use.assign(u64{1} << (ADDRESS_SPACE_BITS - USE_GROUP_BITS), 0);
     group_demoted.assign(group_use.size(), 0);
     layer_group_use.assign(group_use.size(), 0);
-    arena_memory_type_index =
-        FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
-                       reqs.memoryTypeBits)
-            .value();
+    const auto local_type = FindMemoryType(instance.GetMemoryProperties(),
+                                           vk::MemoryPropertyFlagBits::eDeviceLocal, reqs.memoryTypeBits);
+    if (local_type) {
+        arena_memory_type_index = *local_type;
+    } else if (has_sparse_arena) {
+        // The arenas refuse to be created without VRAM (Buffer), so this index is never allocated from.
+        arena_memory_type_index = reqs.memoryTypeBits ? std::countr_zero(reqs.memoryTypeBits) : 0;
+        LOG_ERROR_COUNTED(Render_Vulkan,
+                          "Sparse arena: no device-local memory type in {:#x}: no arena takes VRAM",
+                          reqs.memoryTypeBits);
+    }
     arena_memory_type_bits = reqs.memoryTypeBits;
     {
         const auto& properties = instance.GetMemoryProperties();

@@ -52,6 +52,37 @@ bool GuestInVram() {
     return s_is_on;
 }
 
+/// A host-visible type in `bits`, cached first. System memory first, so that a discrete GPU never
+/// puts the game's memory in its PCI BAR; device-local types only when there is none, since on a
+/// UMA GPU (Intel iGPUs) every host-visible type is device-local too.
+std::uint32_t FindHostVisibleType(std::uint32_t bits, bool can_be_uncached) {
+    for (const bool can_be_device_local : {false, true}) {
+        for (const bool is_cached : {true, false}) {
+            if (!is_cached && !can_be_uncached) {
+                continue;
+            }
+            for (std::uint32_t i = 0; i < s_memory_properties.memoryTypeCount; ++i) {
+                const auto flags = s_memory_properties.memoryTypes[i].propertyFlags;
+                if (!(bits & (1u << i)) || !(flags & vk::MemoryPropertyFlagBits::eHostVisible) ||
+                    (!can_be_device_local && (flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) ||
+                    (is_cached && !(flags & vk::MemoryPropertyFlagBits::eHostCached))) {
+                    continue;
+                }
+                if (can_be_device_local) {
+                    static std::atomic<bool> s_has_told{false};
+                    if (!s_has_told.exchange(true)) {
+                        std::printf("Guest memory: no host-visible system memory type in %#x: device-local "
+                                    "host-visible type %u (unified memory)\n",
+                                    bits, i);
+                    }
+                }
+                return i;
+            }
+        }
+    }
+    return ~0u;
+}
+
 std::uint32_t FindType(std::uint32_t bits) {
     if (GuestInVram()) {
         const auto want = vk::MemoryPropertyFlagBits::eHostVisible |
@@ -62,15 +93,7 @@ std::uint32_t FindType(std::uint32_t bits) {
             }
         }
     }
-    const auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
-    for (std::uint32_t i = 0; i < s_memory_properties.memoryTypeCount; ++i) {
-        const auto flags = s_memory_properties.memoryTypes[i].propertyFlags;
-        if ((bits & (1u << i)) && (flags & want) == want &&
-            !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
-            return i;
-        }
-    }
-    return ~0u;
+    return FindHostVisibleType(bits, false);
 }
 
 /// Uses of a chunk's buffer. With the layer's memory module the chunk buffers are what the GPU
@@ -160,7 +183,7 @@ int AllocChunk(u64 phys, u64 cb_range, PsHostGpuShare** pp_out_share) {
     const std::uint32_t type = FindType(requirements.memoryTypeBits);
     if (type == ~0u) {
         s_device.destroyBuffer(buffer);
-        return fail("finding a cached system memory type", vk::Result::eErrorFeatureNotPresent);
+        return fail("finding a cached host-visible memory type",vk::Result::eErrorFeatureNotPresent);
     }
     const vk::MemoryAllocateFlagsInfo address_flags{
         .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
@@ -225,22 +248,6 @@ int AllocChunk(u64 phys, u64 cb_range, PsHostGpuShare** pp_out_share) {
 /// at offset 0 only, CPU access through it may be uncached).
 vk::DeviceSize s_import_alignment = 4096;
 
-std::uint32_t FindHostType(std::uint32_t bits) {
-    // Cached host memory first, then any host-visible type the import allows.
-    for (const bool is_cached : {true, false}) {
-        for (std::uint32_t i = 0; i < s_memory_properties.memoryTypeCount; ++i) {
-            const auto flags = s_memory_properties.memoryTypes[i].propertyFlags;
-            if (!(bits & (1u << i)) || !(flags & vk::MemoryPropertyFlagBits::eHostVisible) ||
-                (flags & vk::MemoryPropertyFlagBits::eDeviceLocal) ||
-                (is_cached && !(flags & vk::MemoryPropertyFlagBits::eHostCached))) {
-                continue;
-            }
-            return i;
-        }
-    }
-    return ~0u;
-}
-
 constexpr vk::BufferUsageFlags ChunkUsage =
     vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
     vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer |
@@ -267,7 +274,7 @@ bool ImportHost(void* p_pointer, u64 cb_range, vk::Buffer& buffer, vk::DeviceMem
         vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, p_pointer);
     const auto requirements = s_device.getBufferMemoryRequirements(created);
     const std::uint32_t type = props_result == vk::Result::eSuccess
-                                   ? FindHostType(props.memoryTypeBits & requirements.memoryTypeBits)
+                                   ? FindHostVisibleType(props.memoryTypeBits & requirements.memoryTypeBits, true)
                                    : ~0u;
     if (type == ~0u) {
         s_device.destroyBuffer(created);
@@ -755,7 +762,6 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
             return false;
         }
         const vk::Device dev = instance.GetDevice();
-        const vk::PhysicalDeviceMemoryProperties props = instance.GetPhysicalDevice().getMemoryProperties();
         constexpr u64 Size = 2 << 20, Offset = 1 << 20;
         const vk::ExternalMemoryBufferCreateInfo external{
             .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT,
@@ -771,15 +777,7 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
             return false;
         }
         const auto requirements = dev.getBufferMemoryRequirements(buffer);
-        std::uint32_t type = ~0u;
-        const auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
-        for (std::uint32_t i = 0; i < props.memoryTypeCount && type == ~0u; ++i) {
-            const auto flags = props.memoryTypes[i].propertyFlags;
-            if ((requirements.memoryTypeBits & (1u << i)) && (flags & want) == want &&
-                !(flags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
-                type = i;
-            }
-        }
+        const std::uint32_t type = FindHostVisibleType(requirements.memoryTypeBits, false);
         bool is_ok = false;
         vk::DeviceMemory memory{};
         int h_fd = -1;
@@ -850,7 +848,7 @@ bool DmaBufWorks(const Vulkan::Instance& instance) {
             s_detected.sz_dmabuf = s_is_whole_only ? "whole" : "offsets";
         } else if (s_detected.dmabuf_read_mbps == 0.0) {
             std::printf("Guest memory: the driver's dma-buf cannot be mapped (%s)\n",
-                        h_fd >= 0 ? "mmap failed" : "no exportable cached system memory");
+                        h_fd >= 0 ? "mmap failed" : "no exportable cached host-visible memory");
             s_detected.sz_dmabuf = "unmappable";
         }
         return is_ok;
