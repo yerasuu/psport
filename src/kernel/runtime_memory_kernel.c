@@ -31,7 +31,9 @@ static int trace_memory(void) { static int s_is_enabled=-1; if (s_is_enabled<0) 
 static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
 /* libkernel checks these arguments itself before the map system calls (REA, kb #1769). */
 enum { SDK_FIXED_NEEDS_ADDRESS=0x01700000, FLEXIBLE_MAP_FLAGS=0x400090, DIRECT_MAP_FLAGS=0x600490 };
-static _Atomic uint64_t s_c_refused_arguments, s_c_fixed_at_null;
+/* Titles built before SDK 3.00 get only the low byte of the protection checked (shadPS4). */
+enum { SDK_FULL_DIRECT_PROT=0x03000000, MAP_SANITIZER_FLAG=0x200000, MAP_ALIGNMENT_FLAGS=0x1F000000, MAX_DIRECT_MAP_ALIGNMENT=0x40000000 };
+static _Atomic uint64_t s_c_refused_arguments, s_c_fixed_at_null, s_c_retyped_maps;
 static int32_t refuse_argument(const char *sz_call, const char *sz_reason, uint64_t value) {
     atomic_fetch_add(&s_c_refused_arguments,1);
     fprintf(stderr,"Runtime: %s refused: %s (%#" PRIx64 "), EINVAL\n", sz_call, sz_reason, value);
@@ -101,23 +103,25 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t cb_range,
 static ABI int32_t direct_allocate_main(uint64_t cb_range, uint64_t alignment, int type, int64_t *p_out) {
     return direct_allocate(0, (int64_t)POOL_SIZE, cb_range, alignment, type, p_out);
 }
-static int32_t map_direct_locked(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical, uint64_t alignment) {
+/* type -1: the type the direct memory was allocated with. */
+static int32_t map_direct_locked(void **pp_out, uint64_t cb_range, int type, int prot, int flags, int64_t physical, uint64_t alignment) {
     if (!alignment) alignment=PAGE;
     if (!pp_out || physical < 0 || (uint64_t)physical % PAGE || !cb_range || cb_range % PAGE || !valid_alignment(alignment) ||
         (prot & ~0x37)) return INVALID;
     if (!direct_range_allocated((uint64_t)physical,cb_range)) return INVALID;
-    int32_t result=place(pp_out,cb_range,prot,flags,alignment,KIND_DIRECT,block_type((uint64_t)physical),(uint64_t)physical);
+    if (type<0) type=block_type((uint64_t)physical);
+    int32_t result=place(pp_out,cb_range,prot,flags,alignment,KIND_DIRECT,type,(uint64_t)physical);
     if (!result) ++s_c_maps;
     return result;
 }
-static ABI int32_t direct_map(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical, uint64_t alignment) {
+static int32_t map_direct(const char *sz_call, void **pp_out, uint64_t cb_range, int type, int prot, int flags, int64_t physical,
+                          uint64_t alignment) {
     void *p_at=pp_out ? *pp_out : NULL;
-    if (flags & ~DIRECT_MAP_FLAGS) return refuse_argument("sceKernelMapDirectMemory","flags",(uint64_t)(uint32_t)flags);
-    if ((uintptr_t)p_at%PAGE) return refuse_argument("sceKernelMapDirectMemory","address not 16 KiB aligned",(uintptr_t)p_at);
-    const int32_t refused=check_fixed_at_null("sceKernelMapDirectMemory",pp_out,&flags);
+    if ((uintptr_t)p_at%PAGE) return refuse_argument(sz_call,"address not 16 KiB aligned",(uintptr_t)p_at);
+    const int32_t refused=check_fixed_at_null(sz_call,pp_out,&flags);
     if (refused) return refused;
     write_lock();
-    int32_t result=map_direct_locked(pp_out ? &p_at : NULL,cb_range,prot,flags,physical,alignment);
+    int32_t result=map_direct_locked(pp_out ? &p_at : NULL,cb_range,type,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
     if (result) printf("Runtime: mapping direct memory %#" PRIx64 ", size=%" PRIu64 " failed (error %#x)\n", (uint64_t)physical, cb_range, (unsigned)result);
@@ -125,6 +129,37 @@ static ABI int32_t direct_map(void **pp_out, uint64_t cb_range, int prot, int fl
         *pp_out=p_at;
         if (trace_memory()) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", p_at, cb_range, prot);
     }
+    return result;
+}
+static ABI int32_t direct_map(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical, uint64_t alignment) {
+    if (flags & ~DIRECT_MAP_FLAGS) return refuse_argument("sceKernelMapDirectMemory","flags",(uint64_t)(uint32_t)flags);
+    return map_direct("sceKernelMapDirectMemory",pp_out,cb_range,-1,prot,flags,physical,alignment);
+}
+/* The alignment checks come first and in libkernel's order (REA, kb #1775); the rest is the kernel's
+ * side, not read, so it follows sceKernelMapDirectMemory and shadPS4's sceKernelMapDirectMemory2. */
+static ABI int32_t direct_map2(void **pp_out, uint64_t cb_range, int type, int prot, int flags, int64_t physical,
+                               uint64_t alignment) {
+    static const char sz_call[]="sceKernelMapDirectMemory2";
+    if (alignment & (alignment-1)) return refuse_argument(sz_call,"alignment not a power of two",alignment);
+    if (flags & MAP_ALIGNMENT_FLAGS) return refuse_argument(sz_call,"alignment flags",(uint64_t)(uint32_t)flags);
+    if (alignment%PAGE) return refuse_argument(sz_call,"alignment not 16 KiB aligned",alignment);
+    if (alignment>MAX_DIRECT_MAP_ALIGNMENT) return refuse_argument(sz_call,"alignment above 1 GiB",alignment);
+    if (type<-1 || type>10) return refuse_argument(sz_call,"memory type",(uint64_t)(uint32_t)type);
+    if (flags & ~DIRECT_MAP_FLAGS) return refuse_argument(sz_call,"flags",(uint64_t)(uint32_t)flags);
+    if (flags & MAP_SANITIZER_FLAG) return refuse_argument(sz_call,"sanitizer mapping outside a sanitizer process",(uint64_t)(uint32_t)flags);
+    if (!cb_range || cb_range%PAGE) return refuse_argument(sz_call,"length zero or not 16 KiB aligned",cb_range);
+    if (physical<0 || (uint64_t)physical%PAGE) return refuse_argument(sz_call,"direct memory offset negative or not 16 KiB aligned",(uint64_t)physical);
+    if (runtime_process_sdk_version()<SDK_FULL_DIRECT_PROT) prot=(uint8_t)prot;
+    if (prot & ~0x37) return refuse_argument(sz_call,"protection",(uint64_t)(uint32_t)prot);
+    read_lock();
+    const int allocated_type=block_type((uint64_t)physical);
+    read_unlock();
+    const int32_t result=map_direct(sz_call,pp_out,cb_range,type,prot,flags,physical,alignment);
+    /* The mapping reports the requested type; the host maps every type the same way and nothing
+     * read says whether the kernel also retypes the allocation, so it keeps its own. */
+    if (!result && type>=0 && type!=allocated_type && atomic_fetch_add(&s_c_retyped_maps,1)==0)
+        printf("Runtime: %s: type %d not distinguished from the allocation's type %d: the mapping reports it, the allocation keeps its own\n",
+               sz_call, type, allocated_type);
     return result;
 }
 static ABI int32_t direct_map_named(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical,
@@ -447,7 +482,7 @@ static ABI int32_t batch_map2(BatchEntry *p_entries, int c_entries, int *p_proce
     for (; is_done<c_entries; ++is_done) {
         BatchEntry *p_batch_entry=&p_copy[is_done];
         switch (p_batch_entry->operation) {
-        case 0: result=map_direct_locked(&p_batch_entry->start,p_batch_entry->length,(uint8_t)p_batch_entry->prot,flags,(int64_t)p_batch_entry->offset,0); break;
+        case 0: result=map_direct_locked(&p_batch_entry->start,p_batch_entry->length,-1,(uint8_t)p_batch_entry->prot,flags,(int64_t)p_batch_entry->offset,0); break;
         case 1: result=unmap_locked((uintptr_t)p_batch_entry->start,p_batch_entry->length); break;
         case 2: result=protect_locked((uintptr_t)p_batch_entry->start,p_batch_entry->length,(uint8_t)p_batch_entry->prot,-1); break;
         case 3: result=map_flexible_locked(&p_batch_entry->start,p_batch_entry->length,(uint8_t)p_batch_entry->prot,flags); break;
@@ -592,6 +627,7 @@ static const RuntimeExport s_exports[]={
     {"sceKernelGetDirectMemorySize",direct_size}, {"sceKernelAllocateDirectMemory",direct_allocate},
     {"sceKernelAllocateMainDirectMemory",direct_allocate_main},
     {"sceKernelMapDirectMemory",direct_map}, {"sceKernelMapNamedDirectMemory",direct_map_named},
+    {"sceKernelMapDirectMemory2",direct_map2},
     {"sceKernelReleaseDirectMemory",direct_release}, {"sceKernelMunmap",direct_unmap}, {"munmap",direct_unmap},
     {"sceKernelCheckedReleaseDirectMemory",direct_checked_release},
     {"sceKernelMapFlexibleMemory",kernel_map_flexible}, {"sceKernelMapNamedFlexibleMemory",map_flexible_named},
@@ -616,8 +652,9 @@ void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",
            s_c_allocations, s_c_maps, s_cb_live, POOL_SIZE);
     printf("Runtime: virtual ranges reserved=%zu\n", s_c_reservations);
-    printf("Runtime: memory call arguments refused=%" PRIu64 ", MAP_FIXED at address 0 placed anywhere=%" PRIu64 "\n",
-           atomic_load(&s_c_refused_arguments), atomic_load(&s_c_fixed_at_null));
+    printf("Runtime: memory call arguments refused=%" PRIu64 ", MAP_FIXED at address 0 placed anywhere=%" PRIu64
+           ", direct maps with a type other than the allocation's=%" PRIu64 "\n",
+           atomic_load(&s_c_refused_arguments), atomic_load(&s_c_fixed_at_null), atomic_load(&s_c_retyped_maps));
     printf("Runtime: memory protects=%zu, queries=%zu, regions=%zu\n", s_c_protects, s_c_queries, g_c_vmas);
 }
 void runtime_memory_flexible_report(void) {
