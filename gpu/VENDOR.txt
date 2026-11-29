@@ -70,5 +70,14 @@ Backported from upstream b4e7ae7..c1b2655 (#657), recompiler fixes, ShaderBinary
   V# candidates.
   psport deviation with 945dbc3cc/08225c2b3: needs_lds_barriers comes from capability (no guaranteed
   64-lane compute subgroup, IsSubgroupSize64Supported) instead of the NVIDIA/KosmicKrisp driver ids.
+Backported from upstream 0614ce324b..a575ac2843 (kb #1760), recompiler fixes, ShaderBinaryVersion 17,
+  ShaderMetaVersion 15:
+  f048bb748f f32 atomic min/max fallback branches instead of running both integer atomics (#5714);
+  psport's paged buffer pointers kept, EmitBufferAccess refactor and shared f32 min/max not taken.
+  6999be18c6 VOPC SDWA sdst in dst[1] (#5535). b2ad718fd9 FindILsb64 upper word (#5622).
+  312cfbae77 32-bit shift amount of S_LSHL/LSHR/ASHR_B64 (#5725), abe42da9e0 S_LSHR_B64 (#5723),
+  f3687cc400 S_BFM_B64 (#5724). 0579998122 IMAGE_SAMPLE_D_CL (#5771). 1f1f4c6a50 V_CVT_F32_UBYTE0-3
+  VOP3 operand types (#5719). 0951d80f55 F32x2 phis and UndefF32x2 (#5620). 340f078015 T# dword 1
+  masked by an s_and_b32 immediate as a post-op (#5769).
 Also backported after b4e7ae7: 124328bcd I/O event queue filters (#5192) in equeue.{h,cpp}, over the
   runtime's descriptor table (src/kernel/runtime_file.c) instead of the handle table and Core::Net.
