@@ -9,7 +9,7 @@ namespace Audiodec::Abi {
 constexpr std::uint32_t ORBIS_AUDIODEC_TYPE_AT9 = 1;
 constexpr std::uint32_t ORBIS_AUDIODEC_TYPE_MP3 = 2;
 constexpr std::uint32_t ORBIS_AUDIODEC_TYPE_M4AAC = 3;
-constexpr std::uint32_t C_CODEC_TYPES = 4;
+constexpr std::uint32_t C_CODEC_TYPES = 10;
 
 constexpr std::int32_t ORBIS_AUDIODEC_WORD_24BIT = 0;
 constexpr std::int32_t ORBIS_AUDIODEC_WORD_16BIT = 1;
@@ -17,7 +17,6 @@ constexpr std::int32_t ORBIS_AUDIODEC_WORD_FLOAT = 2;
 
 constexpr std::uint32_t ORBIS_AUDIODEC_M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t ORBIS_AUDIODEC_M4AAC_CONFIG_RAW = 2;
-constexpr std::uint32_t ORBIS_AUDIODEC_M4AAC_MAX_CHANNELS = 8;
 constexpr std::int32_t ORBIS_AUDIODEC_M4AAC_RESULT_DECODE_ERROR = -4;
 constexpr std::int32_t ORBIS_AUDIODEC_M4AAC_RESULT_INSUFFICIENT_DATA = -5;
 
@@ -43,6 +42,8 @@ constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_SAMPLING_FREQ = static
 constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_ENABLE_HEAAC = static_cast<std::int32_t>(0x807F0302);
 constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_CONFIG_NUMBER = static_cast<std::int32_t>(0x807F0303);
 constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_MAX_CHANNELS = static_cast<std::int32_t>(0x807F0304);
+constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_WORD_18 = static_cast<std::int32_t>(0x807F0305);
+constexpr std::int32_t ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_WORD_1C = static_cast<std::int32_t>(0x807F0306);
 constexpr std::int32_t ORBIS_AUDIODEC_ERROR_AT9_INVALID_CONFIG_DATA = static_cast<std::int32_t>(0x807F1000);
 
 struct SceAudiodecAuInfo {

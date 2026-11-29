@@ -3,7 +3,8 @@
 psport's own `libSceAudiodec`: the PS4 audio decoders for ATRAC9, MP3 and MPEG-4 AAC (ADTS or raw access
 units). It replaces AnyPS5's port and keeps none of its code: the API follows what the game links against
 (NIDs, the structure layouts and error codes in `Abi.hpp`), and the contract of each export (order of the
-checks, error codes, defaults) was read as facts from AnyPS5's `Export.cpp`, not copied (FORK.md). The decoding
+checks, error codes, defaults) was read as facts from AnyPS5's `Export.cpp`, not copied, and the checks of
+`sceAudiodecCreateDecoder` were then read from the firmware (kb #1779, FORK.md). The decoding
 goes through FFmpeg's libavcodec API (`mp3float` and `aac`, the FFmpeg libpsport-gpu links for AvPlayer) and
 LibAtrac9's API (`third_party/LibAtrac9`, 16-bit frames, scaled for float output).
 
@@ -15,5 +16,5 @@ LibAtrac9's API (`third_party/LibAtrac9`, 16-bit frames, scaled for float output
   also reads the gapless window an MP3 frame's LAME (Xing/Info), VBRI or FGH header announces, which Ajm
   applies unless the instance sets IgnoreOfl.
 
-The parameters of the first decoders created are logged (`Audiodec: create ...`); unsupported codecs and
-parameters (24-bit PCM, an unknown AAC configuration) and failed decodes are logged with their counts.
+The parameters of the first decoders created are logged (`Audiodec: create ...`); the codec types psport does not
+implement (4 to 10), refused parameters and failed decodes are logged with their counts.

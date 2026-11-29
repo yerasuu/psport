@@ -17,7 +17,6 @@
 {"+AFvOEXrKJk",1},
 {"+BJ9svDmjYs",1},
 {"+BzXYkqYeLE",1},
-{"+DY07NwJb0s",1},
 {"+DzXseDVkeI",1},
 {"+F7C-hdk7+E",2},
 {"+FYcYefsVX0",1},

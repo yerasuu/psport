@@ -6,10 +6,13 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <utility>
 #include "Abi.hpp"
 #include "Decoders.hpp"
 #include "common/types.h"
 #include "core/libraries/libs.h"
+
+extern "C" std::uint32_t runtime_process_sdk_version(void);
 
 namespace Libraries::Audiodec {
 
@@ -19,6 +22,12 @@ using namespace ::Audiodec;
 using namespace ::Audiodec::Abi;
 
 constexpr std::size_t C_DECODER_SLOTS = 64;
+// Titles built with an older SDK may pass an MP3 or M4AAC info block of any size to create.
+constexpr std::uint32_t SDK_CHECKS_BSI_SIZE = 0x01700000;
+constexpr std::uint32_t M4AAC_MAX_FREQUENCY_INDEX = 11;
+// Later SDKs append two words of unknown name to SceAudiodecParamM4aac, at +0x18 and +0x1C.
+constexpr std::size_t I_M4AAC_WORD_18 = 6;
+constexpr std::size_t I_M4AAC_WORD_1C = 7;
 
 struct DecoderSlot {
     std::mutex lock;
@@ -30,7 +39,6 @@ struct DecoderSlot {
 // Create and delete take the table exclusively; decodes on different handles run side by side.
 std::shared_mutex s_table_lock;
 std::array<DecoderSlot, C_DECODER_SLOTS> s_slots;
-std::array<std::atomic<std::uint32_t>, C_CODEC_TYPES> s_c_initialized{};
 
 bool IsCodec(std::uint32_t codec) { return codec == ORBIS_AUDIODEC_TYPE_AT9 || codec == ORBIS_AUDIODEC_TYPE_MP3 || codec == ORBIS_AUDIODEC_TYPE_M4AAC; }
 
@@ -64,10 +72,34 @@ PcmFormat ReadPcmFormat(const void* p_param) {
     return static_cast<const SceAudiodecParamHeader*>(p_param)->iBwPcm == ORBIS_AUDIODEC_WORD_16BIT ? PcmFormat::S16 : PcmFormat::Float;
 }
 
+std::int32_t RejectWordSize(std::uint32_t codec, std::int32_t word_size) {
+    static std::atomic<std::uint32_t> s_c_rejected{0};
+    LogCounted(s_c_rejected, "%s decoder with PCM word size %d is not valid", GetCodecName(codec), word_size);
+    return ORBIS_AUDIODEC_ERROR_INVALID_WORD_LENGTH;
+}
+
+std::uint32_t ReadBsiSize(const SceAudiodecCtrl& ctrl) { return *static_cast<const std::uint32_t*>(ctrl.pBsiInfo); }
+
+bool IsBsiSizeChecked() { return runtime_process_sdk_version() >= SDK_CHECKS_BSI_SIZE; }
+
+std::int32_t CheckCtrlPointers(const SceAudiodecCtrl* p_ctrl) {
+    std::int32_t error = 0;
+    if (!p_ctrl) {
+        error = ORBIS_AUDIODEC_ERROR_INVALID_CTRL_POINTER;
+    } else if (!p_ctrl->pParam) {
+        error = ORBIS_AUDIODEC_ERROR_INVALID_PARAM_POINTER;
+    } else if (!p_ctrl->pBsiInfo) {
+        error = ORBIS_AUDIODEC_ERROR_INVALID_BSI_INFO_POINTER;
+    }
+    if (error != 0) {
+        static std::atomic<std::uint32_t> s_c_rejected{0};
+        LogCounted(s_c_rejected, "null control block, parameters or info (%#x)", static_cast<unsigned>(error));
+    }
+    return error;
+}
+
 std::int32_t CheckCtrl(const SceAudiodecCtrl* p_ctrl, std::uint32_t codec) {
-    if (!p_ctrl) return ORBIS_AUDIODEC_ERROR_INVALID_CTRL_POINTER;
-    if (!p_ctrl->pParam) return ORBIS_AUDIODEC_ERROR_INVALID_PARAM_POINTER;
-    if (!p_ctrl->pBsiInfo) return ORBIS_AUDIODEC_ERROR_INVALID_BSI_INFO_POINTER;
+    if (const std::int32_t error = CheckCtrlPointers(p_ctrl); error != 0) return error;
     const auto& header = *static_cast<const SceAudiodecParamHeader*>(p_ctrl->pParam);
     const std::uint32_t cb_info = *static_cast<const std::uint32_t*>(p_ctrl->pBsiInfo);
     bool is_param_size_valid = false, is_info_size_valid = false;
@@ -129,49 +161,117 @@ void WriteMp3Info(SceAudiodecMp3Info& info, std::uint32_t word) {
     info.iResult = 0;
 }
 
-std::int32_t OpenM4aac(const SceAudiodecParamM4aac& param, SceAudiodecM4aacInfo& info, DecoderSlot& slot) {
+std::int32_t CreateAt9(const SceAudiodecCtrl& ctrl, std::unique_ptr<UnitDecoder>& p_out_decoder, Atrac9Layout& out_layout) {
     static std::atomic<std::uint32_t> s_c_rejected{0};
+    const auto& param = *static_cast<const SceAudiodecParamAt9*>(ctrl.pParam);
+    const std::uint32_t cb_info = ReadBsiSize(ctrl);
+    if (param.uiSize != sizeof(SceAudiodecParamAt9)) {
+        LogCounted(s_c_rejected, "ATRAC9 parameters of %u bytes are not valid", param.uiSize);
+        return ORBIS_AUDIODEC_ERROR_INVALID_PARAM_SIZE;
+    }
+    if (cb_info != sizeof(SceAudiodecAt9Info)) {
+        LogCounted(s_c_rejected, "ATRAC9 info of %u bytes is not valid", cb_info);
+        return ORBIS_AUDIODEC_ERROR_INVALID_BSI_INFO_SIZE;
+    }
+    // Checked before LibAtrac9 sees the config, because it indexes its six channel layouts with these bits unchecked.
+    const std::uint32_t i_channel_config = param.uiConfigData[1] >> 1 & 7;
+    if (i_channel_config > 5) {
+        LogCounted(s_c_rejected, "ATRAC9 channel configuration %u is not valid", i_channel_config);
+        return ORBIS_AUDIODEC_ERROR_AT9_INVALID_CONFIG_DATA;
+    }
+    p_out_decoder = OpenAtrac9(ReadPcmFormat(&param), param.uiConfigData, out_layout);
+    if (!p_out_decoder) return ORBIS_AUDIODEC_ERROR_AT9_INVALID_CONFIG_DATA;
+    if (param.iBwPcm != ORBIS_AUDIODEC_WORD_16BIT && param.iBwPcm != ORBIS_AUDIODEC_WORD_FLOAT) {
+        p_out_decoder.reset();
+        return RejectWordSize(ORBIS_AUDIODEC_TYPE_AT9, param.iBwPcm);
+    }
+    WriteAt9Info(*static_cast<SceAudiodecAt9Info*>(ctrl.pBsiInfo), out_layout);
+    return 0;
+}
+
+std::int32_t CreateMp3(const SceAudiodecCtrl& ctrl, std::unique_ptr<UnitDecoder>& p_out_decoder) {
+    static std::atomic<std::uint32_t> s_c_rejected{0};
+    const auto& param = *static_cast<const SceAudiodecParamMp3*>(ctrl.pParam);
+    const std::uint32_t cb_info = ReadBsiSize(ctrl);
+    if (param.uiSize != sizeof(SceAudiodecParamMp3)) {
+        LogCounted(s_c_rejected, "MP3 parameters of %u bytes are not valid", param.uiSize);
+        return ORBIS_AUDIODEC_ERROR_INVALID_PARAM_SIZE;
+    }
+    if (IsBsiSizeChecked() && cb_info != sizeof(SceAudiodecMp3Info)) {
+        LogCounted(s_c_rejected, "MP3 info of %u bytes is not valid", cb_info);
+        return ORBIS_AUDIODEC_ERROR_INVALID_BSI_INFO_SIZE;
+    }
+    if (param.iBwPcm != ORBIS_AUDIODEC_WORD_16BIT) return RejectWordSize(ORBIS_AUDIODEC_TYPE_MP3, param.iBwPcm);
+    p_out_decoder = OpenMp3(PcmFormat::S16);
+    return p_out_decoder ? 0 : ORBIS_AUDIODEC_ERROR_API_FAIL;
+}
+
+std::int32_t CreateM4aac(const SceAudiodecCtrl& ctrl, std::unique_ptr<UnitDecoder>& p_out_decoder) {
+    static std::atomic<std::uint32_t> s_c_rejected{0};
+    const auto& param = *static_cast<const SceAudiodecParamM4aac*>(ctrl.pParam);
+    const auto* p_words = static_cast<const std::uint32_t*>(ctrl.pParam);
+    const std::uint32_t cb_info = ReadBsiSize(ctrl);
+    if (IsBsiSizeChecked() && cb_info != sizeof(SceAudiodecM4aacInfo)) {
+        LogCounted(s_c_rejected, "M4AAC info of %u bytes is not valid", cb_info);
+        return ORBIS_AUDIODEC_ERROR_INVALID_BSI_INFO_SIZE;
+    }
+    const std::size_t c_words = param.uiSize / sizeof(std::uint32_t);
+    if (param.uiSize % sizeof(std::uint32_t) != 0 || c_words < I_M4AAC_WORD_18 || c_words > I_M4AAC_WORD_1C + 1) {
+        LogCounted(s_c_rejected, "M4AAC parameters of %u bytes are not valid", param.uiSize);
+        return ORBIS_AUDIODEC_ERROR_INVALID_PARAM_SIZE;
+    }
+    if (c_words > I_M4AAC_WORD_18 && p_words[I_M4AAC_WORD_18] > 1) {
+        LogCounted(s_c_rejected, "M4AAC parameter word +0x18 %u is not 0 or 1", p_words[I_M4AAC_WORD_18]);
+        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_WORD_18;
+    }
+    if (c_words > I_M4AAC_WORD_1C && p_words[I_M4AAC_WORD_1C] > 2) {
+        LogCounted(s_c_rejected, "M4AAC parameter word +0x1C %u is not 0, 1 or 2", p_words[I_M4AAC_WORD_1C]);
+        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_WORD_1C;
+    }
+    // The firmware takes 1, 6 and 8 channels only from titles its authinfo gives AJM's full AAC codec
+    // (2); psport decodes them for every title, since it has no restricted codec.
+    const std::uint32_t c_channels = param.uiMaxChannels;
+    if (c_channels != 1 && c_channels != 2 && c_channels != 6 && c_channels != 8) {
+        LogCounted(s_c_rejected, "M4AAC with %u channels is not valid", c_channels);
+        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_MAX_CHANNELS;
+    }
+    if (param.iBwPcm != ORBIS_AUDIODEC_WORD_16BIT && param.iBwPcm != ORBIS_AUDIODEC_WORD_FLOAT) {
+        return RejectWordSize(ORBIS_AUDIODEC_TYPE_M4AAC, param.iBwPcm);
+    }
+    if (param.uiEnableHeaac != 0 && (param.uiEnableHeaac != 1 || c_channels > 2)) {
+        LogCounted(s_c_rejected, "M4AAC HE-AAC switch %u with %u channels is not valid", param.uiEnableHeaac, c_channels);
+        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_ENABLE_HEAAC;
+    }
     const bool is_adts = param.uiConfigNumber == ORBIS_AUDIODEC_M4AAC_CONFIG_ADTS;
     if (!is_adts && param.uiConfigNumber != ORBIS_AUDIODEC_M4AAC_CONFIG_RAW) {
         LogCounted(s_c_rejected, "M4AAC config number %u is neither ADTS (1) nor raw (2)", param.uiConfigNumber);
         return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_CONFIG_NUMBER;
     }
-    const std::uint32_t frequency_hz = GetAacFrequencyHz(param.uiSamplingFreqIndex);
-    if (!is_adts && frequency_hz == 0) {
+    if (!is_adts && param.uiSamplingFreqIndex > M4AAC_MAX_FREQUENCY_INDEX) {
         LogCounted(s_c_rejected, "raw M4AAC sampling frequency index %u is not valid", param.uiSamplingFreqIndex);
         return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_SAMPLING_FREQ;
     }
-    if (param.uiMaxChannels > ORBIS_AUDIODEC_M4AAC_MAX_CHANNELS) {
-        LogCounted(s_c_rejected, "M4AAC with %u channels is not valid", param.uiMaxChannels);
-        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_MAX_CHANNELS;
-    }
-    if (param.uiEnableHeaac > 1) {
-        LogCounted(s_c_rejected, "M4AAC HE-AAC switch %u is not valid", param.uiEnableHeaac);
-        return ORBIS_AUDIODEC_ERROR_M4AAC_INVALID_ENABLE_HEAAC;
-    }
-    const std::uint32_t c_channels = param.uiMaxChannels ? param.uiMaxChannels : 2;
-    slot.p_decoder = OpenAac(ReadPcmFormat(&param), is_adts, param.uiSamplingFreqIndex, c_channels);
-    if (!slot.p_decoder) return ORBIS_AUDIODEC_ERROR_API_FAIL;
-    info.uiSamplingFreq = frequency_hz;
+    p_out_decoder = OpenAac(ReadPcmFormat(&param), is_adts, param.uiSamplingFreqIndex, c_channels);
+    if (!p_out_decoder) return ORBIS_AUDIODEC_ERROR_API_FAIL;
+    auto& info = *static_cast<SceAudiodecM4aacInfo*>(ctrl.pBsiInfo);
+    info.uiSamplingFreq = GetAacFrequencyHz(param.uiSamplingFreqIndex);
     info.uiNumberOfChannels = c_channels;
     info.uiHeaac = 0;
     info.iResult = 0;
     return 0;
 }
 
-std::int32_t OpenDecoder(const SceAudiodecCtrl& ctrl, std::uint32_t codec, DecoderSlot& slot) {
+std::int32_t CreateUnitDecoder(const SceAudiodecCtrl& ctrl, std::uint32_t codec, std::unique_ptr<UnitDecoder>& p_out_decoder,
+                               Atrac9Layout& out_layout) {
     switch (codec) {
-        case ORBIS_AUDIODEC_TYPE_AT9: {
-            slot.p_decoder = OpenAtrac9(ReadPcmFormat(ctrl.pParam), static_cast<const SceAudiodecParamAt9*>(ctrl.pParam)->uiConfigData, slot.atrac9_layout);
-            if (!slot.p_decoder) return ORBIS_AUDIODEC_ERROR_AT9_INVALID_CONFIG_DATA;
-            WriteAt9Info(*static_cast<SceAudiodecAt9Info*>(ctrl.pBsiInfo), slot.atrac9_layout);
-            return 0;
+        case ORBIS_AUDIODEC_TYPE_AT9: return CreateAt9(ctrl, p_out_decoder, out_layout);
+        case ORBIS_AUDIODEC_TYPE_MP3: return CreateMp3(ctrl, p_out_decoder);
+        case ORBIS_AUDIODEC_TYPE_M4AAC: return CreateM4aac(ctrl, p_out_decoder);
+        default: {
+            static std::atomic<std::uint32_t> s_c_unimplemented{0};
+            LogCounted(s_c_unimplemented, "codec type %u is not implemented", codec);
+            return ORBIS_AUDIODEC_ERROR_API_FAIL;
         }
-        case ORBIS_AUDIODEC_TYPE_MP3:
-            slot.p_decoder = OpenMp3(ReadPcmFormat(ctrl.pParam));
-            return slot.p_decoder ? 0 : ORBIS_AUDIODEC_ERROR_API_FAIL;
-        default:
-            return OpenM4aac(*static_cast<const SceAudiodecParamM4aac*>(ctrl.pParam), *static_cast<SceAudiodecM4aacInfo*>(ctrl.pBsiInfo), slot);
     }
 }
 
@@ -200,38 +300,29 @@ std::int32_t RejectHandle(std::int32_t h_decoder) {
     return ORBIS_AUDIODEC_ERROR_INVALID_HANDLE;
 }
 
-s32 PS4_SYSV_ABI sceAudiodecInitLibrary(u32 codec) {
-    if (!IsCodec(codec)) return RejectCodec(codec);
-    s_c_initialized[codec].fetch_add(1, std::memory_order_relaxed);
-    return 0;
-}
+s32 PS4_SYSV_ABI sceAudiodecInitLibrary(u32 codec) { return IsCodec(codec) ? 0 : RejectCodec(codec); }
 
-s32 PS4_SYSV_ABI sceAudiodecTermLibrary(u32 codec) {
-    if (!IsCodec(codec)) return RejectCodec(codec);
-    std::uint32_t c_now = s_c_initialized[codec].load(std::memory_order_relaxed);
-    while (c_now > 0 && !s_c_initialized[codec].compare_exchange_weak(c_now, c_now - 1, std::memory_order_relaxed)) {
-    }
-    return 0;
-}
+s32 PS4_SYSV_ABI sceAudiodecTermLibrary(u32 codec) { return IsCodec(codec) ? 0 : RejectCodec(codec); }
 
+// The firmware does not ask for sceAudiodecInitLibrary before a decoder is created.
 s32 PS4_SYSV_ABI sceAudiodecCreateDecoder(SceAudiodecCtrl* p_ctrl, u32 codec) {
-    if (!IsCodec(codec)) return RejectCodec(codec);
-    if (const std::int32_t error = CheckCtrl(p_ctrl, codec); error != 0) return error;
-    LogCreate(*p_ctrl, codec);
-    if (s_c_initialized[codec].load(std::memory_order_relaxed) == 0) {
-        static std::atomic<std::uint32_t> s_c_uninitialized{0};
-        LogCounted(s_c_uninitialized, "%s decoder created before sceAudiodecInitLibrary", GetCodecName(codec));
-        return ORBIS_AUDIODEC_ERROR_ARG;
+    if (const std::int32_t error = CheckCtrlPointers(p_ctrl); error != 0) return error;
+    if (codec == 0 || codec > C_CODEC_TYPES) {
+        static std::atomic<std::uint32_t> s_c_rejected{0};
+        LogCounted(s_c_rejected, "codec type %u is not 1 to %u", codec, C_CODEC_TYPES);
+        return ORBIS_AUDIODEC_ERROR_INVALID_TYPE;
     }
+    std::unique_ptr<UnitDecoder> p_decoder;
+    Atrac9Layout atrac9_layout{};
+    if (const std::int32_t error = CreateUnitDecoder(*p_ctrl, codec, p_decoder, atrac9_layout); error != 0) return error;
+    LogCreate(*p_ctrl, codec);
     std::unique_lock table(s_table_lock);
     for (std::size_t i_slot = 0; i_slot < C_DECODER_SLOTS; ++i_slot) {
         DecoderSlot& slot = s_slots[i_slot];
         if (slot.p_decoder) continue;
         slot.codec = codec;
-        if (const std::int32_t error = OpenDecoder(*p_ctrl, codec, slot); error != 0) {
-            slot.p_decoder.reset();
-            return error;
-        }
+        slot.p_decoder = std::move(p_decoder);
+        slot.atrac9_layout = atrac9_layout;
         return static_cast<s32>(i_slot + 1);
     }
     static std::atomic<std::uint32_t> s_c_full{0};

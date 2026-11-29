@@ -33,6 +33,10 @@
 #define NP_INVALID_ARGUMENT ((int32_t)0x80550003)
 #define NET_ENETUNREACH ((int32_t)0x80410133)
 #define DIALOG_NOT_INITIALIZED ((int32_t)0x80B80003)
+#define AUDIO_IN_INVALID_SIZE ((int32_t)0x80260102)
+#define AUDIO_IN_INVALID_FREQ ((int32_t)0x80260103)
+#define AUDIO_IN_INVALID_TYPE ((int32_t)0x80260104)
+#define AUDIO_IN_INVALID_PARAM ((int32_t)0x80260106)
 #define AUDIO_IN_NOT_OPENED ((int32_t)0x80260109)
 #define MOVE_NO_CONTROLLER 1
 #define MOVE_NOT_INIT ((int32_t)0x80EE0001)
@@ -859,6 +863,30 @@ static ABI int32_t discmap_8a82(const char *sz_path,int64_t off_file,int64_t cb_
 
 /* ---- Devices that are absent: microphone ---- */
 static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
+/* libSceAudioIn's own checks of an open, in its order (kb #1779); a port that passes them still does
+ * not open, since there is no microphone. Types 0, 1 and 5 are what a process whose authinfo has the
+ * firmware's restricting bit may open (without it, any type up to 5); that games have it is inferred. */
+static int32_t audio_in_check_open(const char *sz_call,int32_t type,uint32_t index,uint32_t len,uint32_t freq,uint32_t param) {
+    static uint32_t s_c_calls;
+    const char *sz_reason="no microphone is connected";
+    int32_t result=AUDIO_IN_NOT_OPENED;
+    if (freq!=16000) { sz_reason="frequency is not 16000"; result=AUDIO_IN_INVALID_FREQ; }
+    else if (param>1) { sz_reason="param is not 0 or 1"; result=AUDIO_IN_INVALID_PARAM; }
+    else if (len!=256) { sz_reason="length is not 256"; result=AUDIO_IN_INVALID_SIZE; }
+    else if (type!=0 && type!=1 && type!=5) { sz_reason="type is not 0, 1 or 5"; result=AUDIO_IN_INVALID_TYPE; }
+    else if (index!=0) { sz_reason="index is not 0"; result=AUDIO_IN_INVALID_PARAM; }
+    const uint32_t c_calls=__atomic_add_fetch(&s_c_calls,1,__ATOMIC_RELAXED);
+    if ((c_calls&(c_calls-1))==0)
+        printf("Runtime: %s(type %d, index %u, length %u, frequency %u, param %u): %s (0x%08X), %u opens\n",sz_call,type,index,
+               len,freq,param,sz_reason,(unsigned)result,c_calls);
+    return result;
+}
+static ABI int32_t audio_in_port_open(int32_t user,int32_t type,uint32_t index,uint32_t len,uint32_t freq,uint32_t param) {
+    (void)user; return audio_in_check_open("sceAudioInOpen",type,index,len,freq,param);
+}
+static ABI int32_t audio_in_port_open_ex(int32_t user,int32_t type,uint32_t index,uint64_t extra,uint32_t len,uint32_t freq,uint32_t param) {
+    (void)user; (void)extra; return audio_in_check_open("sceAudioInOpenEx",type,index,len,freq,param);
+}
 /* The firmware answers 0 for any port and leaves the output untouched. */
 static ABI int32_t audio_in_gain(void) { return 0; }
 /* PlayStation Move: the library runs, no motion controller is ever connected. A handle is still
@@ -1033,7 +1061,7 @@ static const RuntimeExport s_exports[]={
     {"sceLoginDialogUpdateStatus",login_status}, {"sceLoginDialogGetStatus",login_status},
     {"sceLoginDialogGetResult",login_result}, {"sceLoginDialogClose",login_close},
     {"sceLoginDialogTerminate",login_term}, {"sceCommonDialogIsUsed",common_is_used},
-    {"sceAudioInOpen",audio_in_open}, {"sceAudioInHqOpen",audio_in_open}, {"sceAudioInGetSilentState",audio_in_open},
+    {"sceAudioInOpen",audio_in_port_open}, {"sceAudioInOpenEx",audio_in_port_open_ex}, {"sceAudioInHqOpen",audio_in_open}, {"sceAudioInGetSilentState",audio_in_open},
     {"sceAudioInGetGain",audio_in_gain}, {"sceAudioInGetRerouteCount",audio_in_open},
     {"sceMoveInit",move_init}, {"sceMoveOpen",move_open}, {"sceMoveGetDeviceInfo",move_device_info},
     {"sceMoveReadStateRecent",move_read_recent}, {"sceMoveSetLightSphere",move_no_controller},
