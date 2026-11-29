@@ -208,6 +208,9 @@ static ABI int32_t local_to_utc(int64_t local,int32_t is_dst,int64_t *p_utc,Gues
 }
 
 /* ---- process ---- */
+/* The console's firmware version word (kern.sdk_version), the one psport's online module answers
+ * in sceKernelGetSystemSwVersion (gpu/net/psport_net_glue.cpp), so that both agree. */
+#define SYSTEM_SW_VERSION 0x11000001u
 static uint32_t s_sdk_version, s_psf_attributes;
 void runtime_process_configure(uint32_t sdk, uint32_t attributes) { s_sdk_version=sdk; s_psf_attributes=attributes; }
 uint32_t runtime_process_sdk_version(void) { return s_sdk_version; }
@@ -457,10 +460,12 @@ static ABI int32_t guest_sysctl(const int32_t *p_name,uint32_t namelen,void *p_o
         *p_oldlen=cb_block;
         return 0;
     }
-    if (is_leaf && p_name[0]==6 && (p_name[1]==7 || p_name[1]==3)) { /* hw.pagesize / hw.ncpu */
+    const int is_sdk_version=p_name[0]==1 && p_name[1]==46;
+    if (is_sdk_version && !is_leaf) return fail_posix(ENOTDIR);
+    if (is_leaf && (is_sdk_version || (p_name[0]==6 && (p_name[1]==7 || p_name[1]==3)))) { /* kern.sdk_version / hw.pagesize / hw.ncpu */
         if (p_new_value) return fail_posix(EPERM);
         if (!p_oldlen) return fail_posix(EINVAL);
-        int32_t value=p_name[1]==7 ? PAGE : 7;
+        int32_t value=is_sdk_version ? (int32_t)SYSTEM_SW_VERSION : p_name[1]==7 ? PAGE : 7;
         if (p_old) { if (*p_oldlen<4) return fail_posix(ENOMEM); memcpy(p_old,&value,4); }
         *p_oldlen=4; return 0;
     }

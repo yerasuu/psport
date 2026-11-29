@@ -243,11 +243,22 @@ static Listing *list_directory(const char *sz_path) {
     ps_host_dir_close(p_dir);
     return p_listing;
 }
-static void convert_stat(const PsHostStat *p_host_stat,GuestStat *p_guest_stat) {
+static int game_path(const char *sz_guest);
+/* The console kernel's sizes, measured on a PS4 Pro 10.71 (kb #1768) rather than read from module
+ * code, since libkernel passes the field through: games size their getdents buffers from it. The
+ * game package's files and every directory take 0x10000, but directories under /data 0x8000; other
+ * files keep the host's. sz_guest is an absolute guest path, or empty for a descriptor without one. */
+static uint32_t guest_block_size(const char *sz_guest,const PsHostStat *p_host_stat) {
+    if (!sz_guest || !*sz_guest) return p_host_stat->cb_block;
+    if (game_path(sz_guest)) return 0x10000;
+    if (!PS_HOST_MODE_IS_DIRECTORY(p_host_stat->mode)) return p_host_stat->cb_block;
+    return !strncmp(sz_guest,"/data",5) && (!sz_guest[5] || sz_guest[5]=='/') ? 0x8000 : 0x10000;
+}
+static void convert_stat(const PsHostStat *p_host_stat,const char *sz_guest,GuestStat *p_guest_stat) {
     memset(p_guest_stat,0,sizeof(*p_guest_stat));
     p_guest_stat->dev=(uint32_t)p_host_stat->dev; p_guest_stat->ino=(uint32_t)p_host_stat->ino;
     p_guest_stat->mode=(uint16_t)p_host_stat->mode; p_guest_stat->nlink=(uint16_t)p_host_stat->c_links;
-    p_guest_stat->size=p_host_stat->cb_size; p_guest_stat->blocks=p_host_stat->c_blocks; p_guest_stat->blksize=p_host_stat->cb_block;
+    p_guest_stat->size=p_host_stat->cb_size; p_guest_stat->blocks=p_host_stat->c_blocks; p_guest_stat->blksize=guest_block_size(sz_guest,p_host_stat);
     p_guest_stat->atime=(GuestTimespec){p_host_stat->atime.tv_sec,p_host_stat->atime.tv_nsec};
     p_guest_stat->mtime=(GuestTimespec){p_host_stat->mtime.tv_sec,p_host_stat->mtime.tv_nsec};
     p_guest_stat->ctime=(GuestTimespec){p_host_stat->ctime.tv_sec,p_host_stat->ctime.tv_nsec};
@@ -614,7 +625,12 @@ static int64_t do_fstat(int h_fd,GuestStat *p_out) {
     PsHostStat s;
     int e=ps_host_fs_stat_file(h,&s);
     if (e) return -e;
-    convert_stat(&s,p_out); return 0;
+    char sz_guest[sizeof(s_files[0].sz_path)]="";
+    pthread_mutex_lock(&s_lock);
+    const File *p_file=get(h_fd);
+    if (p_file) memcpy(sz_guest,p_file->sz_path,sizeof(sz_guest));
+    pthread_mutex_unlock(&s_lock);
+    convert_stat(&s,sz_guest,p_out); return 0;
 }
 static int64_t stat_path(const char *sz_guest,GuestStat *p_out,int is_link) {
     char sz_absolute[1024];
@@ -629,7 +645,7 @@ static int64_t stat_path(const char *sz_guest,GuestStat *p_out,int is_link) {
     if (r==-ENOENT && !save_path(sz_guest) && fix_case(sz_path)) r=-pfn_stat(sz_path,&s);
     if (save_trace() && save_path(sz_guest)) printf("Save trace: stat(%s) -> %d, %lld bytes\n",sz_guest,r,r ? -1LL : (long long)s.cb_size);
     if (r) return r;
-    convert_stat(&s,p_out); return 0;
+    convert_stat(&s,sz_guest,p_out); return 0;
 }
 static int64_t do_stat(const char *sz_guest,GuestStat *p_out) { return stat_path(sz_guest,p_out,0); }
 static int64_t do_lstat(const char *sz_guest,GuestStat *p_out) { return stat_path(sz_guest,p_out,1); }

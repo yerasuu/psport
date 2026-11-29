@@ -180,6 +180,19 @@ VideoOutPort* VideoOutDriver::GetPort(int handle) {
     return &main_port;
 }
 
+// psport: the options libSceVideoOut accepts (kb #1768): the low three bits clear or all set (VR),
+// strict colorimetry, and 0x10 only on a port that supports it, which none here does.
+static bool IsBufferOptionValid(u32 option) {
+    const u32 stereo = option & SCE_VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR;
+    const u32 others = option & ~u32(SCE_VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR |
+                                     SCE_VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY);
+    if ((stereo != 0 && stereo != SCE_VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR) || others != 0) {
+        LOG_ERROR_COUNTED(Lib_VideoOut, "Buffer attribute option {:#x} not accepted", option);
+        return false;
+    }
+    return true;
+}
+
 int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* const* addresses,
                                     s32 bufferNum, const BufferAttribute* attribute) {
     const s32 group_index = port->FindFreeGroup();
@@ -205,6 +218,9 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
     if (attribute->reserved0 != 0 || attribute->reserved1 != 0) {
         LOG_ERROR(Lib_VideoOut, "Invalid reserved members");
         return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+    if (!IsBufferOptionValid(attribute->option)) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_OPTION;
     }
     if (attribute->aspect_ratio != 0) {
         LOG_ERROR(Lib_VideoOut, "Invalid aspect ratio = {}", attribute->aspect_ratio);
@@ -281,6 +297,9 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     if (attribute->reserved0 != 0 || attribute->reserved1 != 0) {
         LOG_ERROR(Lib_VideoOut, "Invalid reserved members");
         return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+    if (!IsBufferOptionValid(attribute->option)) {
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_OPTION;
     }
     if (attribute->aspect_ratio != 0) {
         LOG_ERROR(Lib_VideoOut, "Invalid aspect ratio = {}", attribute->aspect_ratio);

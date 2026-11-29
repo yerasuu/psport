@@ -417,9 +417,25 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
     return ORBIS_OK;
 }
 
-s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo(
-    s32 handle, SceVideoOutDeviceCapabilityInfo* pDeviceCapabilityInfo) {
-    pDeviceCapabilityInfo->capability = 0;
+// psport: the checks and their order follow libSceVideoOut (kb #1768). The PS4 Pro measured there
+// reported 1, which the value starts from since the device's own bits are not modelled.
+s32 PS4_SYSV_ABI sceVideoOutGetDeviceCapabilityInfo_(
+    s32 handle, SceVideoOutDeviceCapabilityInfo* pDeviceCapabilityInfo, u64 size) {
+    auto* port = driver->GetPort(handle);
+    if (!port) {
+        LOG_ERROR_COUNTED(Lib_VideoOut, "Device capability of invalid handle = {}", handle);
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
+    }
+    if (!port->is_open) {
+        LOG_ERROR_COUNTED(Lib_VideoOut, "Device capability of closed handle = {}", handle);
+        return ORBIS_VIDEO_OUT_ERROR_PORT_CLOSED;
+    }
+    if (!pDeviceCapabilityInfo || size != sizeof(SceVideoOutDeviceCapabilityInfo)) {
+        LOG_ERROR_COUNTED(Lib_VideoOut, "Device capability info {} of size {}",
+                          fmt::ptr(pDeviceCapabilityInfo), size);
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
+    }
+    pDeviceCapabilityInfo->capability = 1;
     if (presenter->IsHDRSupported()) {
         auto& game_info = Common::ElfInfo::Instance();
         if (game_info.GetPSFAttributes().support_hdr) {
@@ -611,6 +627,10 @@ s32 PS4_SYSV_ABI sceVideoOutConfigureOutputMode_(s32 handle, u32 reserved, const
 
 s32 PS4_SYSV_ABI sceVideoOutSubmitChangeBufferAttribute(s32 handle, s32 attributeIndex,
                                                         const BufferAttribute* attribute) {
+    if (!attribute) {
+        LOG_ERROR_COUNTED(Lib_VideoOut, "Buffer attribute is null");
+        return ORBIS_VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    }
     auto* port = driver->GetPort(handle);
     if (!port || !port->is_open) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -652,7 +672,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("1FZBKy8HeNU", "libSceVideoOut", 1, "libSceVideoOut", sceVideoOutGetVblankStatus);
     LIB_FUNCTION("d1AjT2uZJn0", "libSceVideoOut", 1, "libSceVideoOut", sceVideoOutGetVblankStatus);
     LIB_FUNCTION("kGVLc3htQE8", "libSceVideoOut", 1, "libSceVideoOut",
-                 sceVideoOutGetDeviceCapabilityInfo);
+                 sceVideoOutGetDeviceCapabilityInfo_);
     LIB_FUNCTION("j6RaAUlaLv0", "libSceVideoOut", 1, "libSceVideoOut", sceVideoOutWaitVblank);
     LIB_FUNCTION("U2JJtSqNKZI", "libSceVideoOut", 1, "libSceVideoOut", sceVideoOutGetEventId);
     LIB_FUNCTION("rWUTcKdkUzQ", "libSceVideoOut", 1, "libSceVideoOut", sceVideoOutGetEventData);

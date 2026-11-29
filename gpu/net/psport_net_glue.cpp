@@ -94,8 +94,12 @@ s32 PS4_SYSV_ABI sceKernelGetSystemSwVersion(SwVersionStruct* p_ret) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
     std::memset(p_ret->text_representation, 0, sizeof(p_ret->text_representation));
-    std::snprintf(p_ret->text_representation, sizeof(p_ret->text_representation), "%s", "11.000.000");
-    p_ret->hex_representation = 0x11000001;
+    // psport: libkernel prints the text from the version word (kb #1768), which kern.sdk_version
+    // answers too (src/kernel/runtime_kernel.c).
+    constexpr u32 version = 0x11000001;
+    std::snprintf(p_ret->text_representation, sizeof(p_ret->text_representation), "%2x.%03x.%03x",
+                  version >> 24, (version >> 12) & 0xfff, version & 0xfff);
+    p_ret->hex_representation = version;
     return ORBIS_OK;
 }
 
