@@ -481,6 +481,7 @@ void DrawPreparation::Collect() {
 
 void DrawPreparation::ScannerLoop(std::stop_token stop) {
     Common::SetCurrentThreadName("psport:DrawScan");
+    m_is_on_helper_thread = true;
     PsThreads::MakeBackground();
     auto regs = std::make_unique<AmdGpu::Regs>();
     u64 checksum = 0;
@@ -564,6 +565,7 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
 
 void DrawPreparation::WorkerLoop(std::stop_token stop, u32 i_worker) {
     Common::SetCurrentThreadName(("psport:Prep" + std::to_string(i_worker)).c_str());
+    m_is_on_helper_thread = true;
     PsThreads::MakeBackground();
     auto regs = std::make_unique<AmdGpu::Regs>();
     constexpr u64 NoPosition = ~0ull;
@@ -711,7 +713,8 @@ void DrawPreparation::Count(bool was_used) {
     std::printf("Draw preparation: %llu prepared pipelines used, %llu not (%u workers, "
                 "%llu scanner rebases, %llu resyncs after a buffer with unknown end state, "
                 "%llu after a register checksum mismatch; %llu nested buffers replayed, "
-                "%llu buffers with unknown end state; %llu speculative walks abandoned)\n",
+                "%llu buffers with unknown end state; %llu speculative walks abandoned, "
+                "%llu helper faults left to the GPU thread)\n",
                 static_cast<unsigned long long>(m_c_used), static_cast<unsigned long long>(m_c_unused),
                 m_c_workers, static_cast<unsigned long long>(m_c_rebases),
                 static_cast<unsigned long long>(m_c_unknown_resyncs),
@@ -720,7 +723,9 @@ void DrawPreparation::Count(bool was_used) {
                     m_c_nested_followed.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(
                     m_c_unknown_ends.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(PsSrtFaults::AbandonedWalks()));
+                static_cast<unsigned long long>(PsSrtFaults::AbandonedWalks()),
+                static_cast<unsigned long long>(
+                    m_c_faults_abandoned.load(std::memory_order_relaxed)));
     m_c_used = m_c_unused = 0;
 }
 

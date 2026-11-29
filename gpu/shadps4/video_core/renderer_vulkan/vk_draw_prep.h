@@ -120,6 +120,16 @@ public:
     /// GPU thread: counts whether a prepared draw was used; prints every 5 s (PS_FRAME_STATS).
     void Count(bool is_used);
 
+    /// True on the scanner and the workers, which read guest memory ahead of the GPU thread.
+    [[nodiscard]] static bool OnHelperThread() noexcept {
+        return m_is_on_helper_thread;
+    }
+    /// A helper's guest memory fault, left to its recovery point without serving GPU page
+    /// tracking (page_manager.cpp).
+    static void NoteFaultAbandoned() noexcept {
+        m_c_faults_abandoned.fetch_add(1, std::memory_order_relaxed);
+    }
+
     struct Submission {
         u64 seq{};
         /// Shared with the fresh copy a rescan puts in its place, which workers may still read.
@@ -171,6 +181,8 @@ private:
     u64 m_c_checksum_resyncs = 0; ///< restarts after a start checksum that differed
     std::atomic<u64> m_c_nested_followed{0}; ///< nested indirect buffers the scanner replayed
     std::atomic<u64> m_c_unknown_ends{0};    ///< buffers the scanner stopped in
+    static inline std::atomic<u64> m_c_faults_abandoned{0};
+    static inline thread_local bool m_is_on_helper_thread = false;
     bool m_is_baseline_ready{}; ///< guarded by `m_mutex`
     std::mutex m_mutex;
     std::condition_variable_any m_cv;

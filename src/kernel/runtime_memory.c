@@ -59,7 +59,12 @@ uint64_t pool_size_bytes(void) {
  * protection) share it; map/unmap/protect take it exclusively. Both nest: code
  * under the lock may write guest memory, and a GPU-tracked page then faults into
  * runtime_memory_gpu_protect on the same thread. Readers nest because glibc's
- * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
+ * default rwlock prefers readers; a thread holding it exclusively skips relocking.
+ * The libkernel calls (runtime_memory_kernel.c) read the game's arguments before taking it and
+ * write their results after releasing it, because such a page may be GPU-tracked: its fault
+ * drains the draw pipe, whose recording thread looks regions up here for every draw (a freeze).
+ * A result is the table as the call saw it; another thread changing the table before it is
+ * written is the same race as on the console, where the map can change once the call returns. */
 static pthread_rwlock_t s_lock=PTHREAD_RWLOCK_INITIALIZER;
 static __thread unsigned s_exclusive_depth;
 /* Odd while a writer holds the lock; readers' region caches are valid for one even value. */

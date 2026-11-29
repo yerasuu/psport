@@ -391,6 +391,14 @@ struct PageManager::Impl {
         const auto is_gpu_thread = rasterizer->IsGpuSideThread();
         if (is_gpu_thread) {
             PsStats::g_c_gpu_signal_faults.fetch_add(1, std::memory_order_relaxed);
+        } else if (g_p_runtime_fault_recover && Vulkan::DrawPreparation::OnHelperThread()) {
+            // psport: a draw preparation helper reading ahead of the GPU thread (a worker holds
+            // the shader cache's lock, which the GPU thread takes to add a program). Serving the
+            // fault would drain the draw pipe or download from the GPU, waiting for the GPU
+            // thread while blocking it. It goes back to its recovery point (signals.c) and the
+            // GPU thread reads that memory itself when it reaches the draw.
+            Vulkan::DrawPreparation::NoteFaultAbandoned();
+            return false;
         }
         // Traps on reads too (no access, PsLayer::WriteTraps::NoAccess): their owner first.
         if (PsLayer::WriteTraps::Reasons(addr) & PsLayer::WriteTraps::VramData) {

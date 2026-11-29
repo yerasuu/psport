@@ -69,10 +69,11 @@ static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t cb_range,
         }
         if (!overlap) break;
     }
-    s_blocks[slot] = (Block){start, cb_range, type, 1}; *p_out = (int64_t)start;
+    s_blocks[slot] = (Block){start, cb_range, type, 1};
     ensure_chunks(start,cb_range);
     ++s_c_allocations; s_cb_live += cb_range;
     write_unlock();
+    *p_out = (int64_t)start;
     if (trace_memory()) printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, cb_range, type);
     return 0;
 }
@@ -91,12 +92,16 @@ static int32_t map_direct_locked(void **pp_out, uint64_t cb_range, int prot, int
     return result;
 }
 static ABI int32_t direct_map(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical, uint64_t alignment) {
+    void *p_at=pp_out ? *pp_out : NULL;
     write_lock();
-    int32_t result=map_direct_locked(pp_out,cb_range,prot,flags,physical,alignment);
+    int32_t result=map_direct_locked(pp_out ? &p_at : NULL,cb_range,prot,flags,physical,alignment);
     write_unlock();
     flush_hooks();
     if (result) printf("Runtime: mapping direct memory %#" PRIx64 ", size=%" PRIu64 " failed (error %#x)\n", (uint64_t)physical, cb_range, (unsigned)result);
-    else if (trace_memory()) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", *pp_out, cb_range, prot);
+    else {
+        *pp_out=p_at;
+        if (trace_memory()) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x\n", p_at, cb_range, prot);
+    }
     return result;
 }
 static ABI int32_t direct_map_named(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical,
@@ -175,16 +180,18 @@ static int32_t map_flexible_locked(void **pp_inout, uint64_t cb_range, int prot,
     return result;
 }
 static ABI int32_t map_flexible(void **pp_inout, uint64_t cb_range, int prot, int flags) {
+    void *p_at=pp_inout ? *pp_inout : NULL;
     write_lock();
-    int32_t result=map_flexible_locked(pp_inout,cb_range,prot,flags);
+    int32_t result=map_flexible_locked(pp_inout ? &p_at : NULL,cb_range,prot,flags);
     const size_t c_flexible_maps=s_c_flexible_maps;
     const uint64_t in_use=g_cb_flexible;
     write_unlock();
     flush_hooks();
+    if (!result) *pp_inout=p_at;
     if (result) fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
                         cb_range, (unsigned)result, in_use);
     else if (c_flexible_maps<=LISTED_FLEXIBLE_MAPS || trace_memory())
-        printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *pp_inout, cb_range, prot);
+        printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", p_at, cb_range, prot);
     else if (!(c_flexible_maps&(c_flexible_maps-1)))
         printf("Runtime: flexible memory maps=%zu so far, in use=%" PRIu64 "; only the first %d are listed (PS_TRACE_MEM=1: each)\n",
                c_flexible_maps, in_use, LISTED_FLEXIBLE_MAPS);
@@ -267,14 +274,17 @@ static ABI int32_t reserve_range(void **pp_inout, uint64_t cb_range, int flags, 
     if (!pp_inout || !cb_range || cb_range%PAGE || !valid_alignment(alignment)) return INVALID;
     /* MAP_FIXED replaces what is mapped there (games decommit by reserving over their mappings),
      * so the GPU forgets the range first, as for an unmap. */
-    if ((flags & (MAP_FIXED_FLAG|MAP_NO_OVERWRITE))==MAP_FIXED_FLAG && g_pfn_hook_unmap && *pp_inout && !((uintptr_t)*pp_inout%PAGE))
-        g_pfn_hook_unmap((uintptr_t)*pp_inout,cb_range);
+    void *p_at=*pp_inout;
+    if ((flags & (MAP_FIXED_FLAG|MAP_NO_OVERWRITE))==MAP_FIXED_FLAG && g_pfn_hook_unmap && p_at && !((uintptr_t)p_at%PAGE))
+        g_pfn_hook_unmap((uintptr_t)p_at,cb_range);
     write_lock();
-    int32_t result=place(pp_inout,cb_range,0,flags,alignment,KIND_RESERVED,0,0);
+    int32_t result=place(&p_at,cb_range,0,flags,alignment,KIND_RESERVED,0,0);
     if (!result) ++s_c_reservations;
     write_unlock();
-    if (!result && trace_memory()) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", *pp_inout, cb_range);
-    return result;
+    if (result) return result;
+    *pp_inout=p_at;
+    if (trace_memory()) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", p_at, cb_range);
+    return 0;
 }
 static int32_t protect_locked(uintptr_t start, uint64_t cb_range, int prot, int type) {
     uintptr_t end=start+align_up(cb_range,PAGE);
@@ -306,11 +316,13 @@ static ABI int32_t query_protection(void *p_address, void **pp_start, void **pp_
     size_t first=i, last=i;
     while (first && g_p_vmas[first-1].end==g_p_vmas[first].start && g_p_vmas[first-1].kind!=KIND_RESERVED && g_p_vmas[first-1].prot==g_p_vmas[i].prot) --first;
     while (last+1<g_c_vmas && g_p_vmas[last+1].start==g_p_vmas[last].end && g_p_vmas[last+1].kind!=KIND_RESERVED && g_p_vmas[last+1].prot==g_p_vmas[i].prot) ++last;
-    if (pp_start) *pp_start=(void *)g_p_vmas[first].start;
-    if (pp_end) *pp_end=(void *)g_p_vmas[last].end;
-    if (p_prot) *p_prot=(uint32_t)g_p_vmas[i].prot;
+    const uintptr_t va_start=g_p_vmas[first].start, va_end=g_p_vmas[last].end;
+    const uint32_t prot=(uint32_t)g_p_vmas[i].prot;
     __atomic_add_fetch(&s_c_queries,1,__ATOMIC_RELAXED);
     read_unlock();
+    if (pp_start) *pp_start=(void *)va_start;
+    if (pp_end) *pp_end=(void *)va_end;
+    if (p_prot) *p_prot=prot;
     return 0;
 }
 static ABI int32_t virtual_query(const void *p_address, int flags, VirtualQueryInfo *p_info, uint64_t cb_info) {
@@ -319,6 +331,8 @@ static ABI int32_t virtual_query(const void *p_address, int flags, VirtualQueryI
     size_t i=vma_index((uintptr_t)p_address);
     if (i==g_c_vmas || (g_p_vmas[i].start>(uintptr_t)p_address && !(flags & 1))) { read_unlock(); return ACCESS; }
     Vma v=g_p_vmas[i];
+    __atomic_add_fetch(&s_c_queries,1,__ATOMIC_RELAXED);
+    read_unlock();
     memset(p_info,0,sizeof(*p_info));
     p_info->start=v.start; p_info->end=v.end;
     p_info->offset=v.kind==KIND_DIRECT ? v.phys : 0;
@@ -326,17 +340,17 @@ static ABI int32_t virtual_query(const void *p_address, int flags, VirtualQueryI
     p_info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.pooled ? 8u : 0) |
                 (v.kind!=KIND_RESERVED ? 16u : 0);
     strcpy(p_info->name, v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : v.kind==KIND_FILE ? "file" : "flexible");
-    __atomic_add_fetch(&s_c_queries,1,__ATOMIC_RELAXED);
-    read_unlock();
     return 0;
 }
 static ABI int32_t direct_memory_type(uint64_t phys, int *p_type, void **pp_start, void **pp_end) {
     read_lock();
     for (int i=0;i<LIMIT;++i) if (s_blocks[i].used && phys>=s_blocks[i].start && phys-s_blocks[i].start<s_blocks[i].cb_block) {
-        if (p_type) *p_type=s_blocks[i].type;
-        if (pp_start) *pp_start=(void *)(uintptr_t)s_blocks[i].start;
-        if (pp_end) *pp_end=(void *)(uintptr_t)(s_blocks[i].start+s_blocks[i].cb_block);
-        read_unlock(); return 0;
+        const Block block=s_blocks[i];
+        read_unlock();
+        if (p_type) *p_type=block.type;
+        if (pp_start) *pp_start=(void *)(uintptr_t)block.start;
+        if (pp_end) *pp_end=(void *)(uintptr_t)(block.start+block.cb_block);
+        return 0;
     }
     read_unlock();
     return ACCESS;
@@ -361,8 +375,9 @@ static ABI int32_t direct_memory_query(uint64_t off_direct, int flags, DirectQue
         for (int i=0;i<LIMIT;++i)
             if (s_blocks[i].used && s_blocks[i].start==end && s_blocks[i].type==type) { end+=s_blocks[i].cb_block; grew=1; }
     }
-    p_info->start=s_blocks[i_found].start; p_info->end=end; p_info->memory_type=type;
+    const uint64_t start=s_blocks[i_found].start;
     read_unlock();
+    p_info->start=start; p_info->end=end; p_info->memory_type=type;
     return 0;
 }
 /* Locking only keeps pages resident, which the guest cannot observe: the range is checked and
@@ -386,10 +401,16 @@ static ABI int32_t clear_virtual_range_name(const void *p_address, uint64_t cb_r
 }
 static ABI int32_t batch_map2(BatchEntry *p_entries, int c_entries, int *p_processed, int flags) {
     if (!p_entries || c_entries<0) return INVALID;
+    BatchEntry *p_copy=malloc((size_t)(c_entries ? c_entries : 1)*sizeof(*p_copy));
+    if (!p_copy) {
+        fprintf(stderr,"Runtime: batch map of %d entries failed: no host memory for their copy\n",c_entries);
+        return NO_MEMORY;
+    }
+    memcpy(p_copy,p_entries,(size_t)c_entries*sizeof(*p_copy));
     int32_t result=0; int is_done=0;
     write_lock();
     for (; is_done<c_entries; ++is_done) {
-        BatchEntry *p_batch_entry=&p_entries[is_done];
+        BatchEntry *p_batch_entry=&p_copy[is_done];
         switch (p_batch_entry->operation) {
         case 0: result=map_direct_locked(&p_batch_entry->start,p_batch_entry->length,(uint8_t)p_batch_entry->prot,flags,(int64_t)p_batch_entry->offset,0); break;
         case 1: result=unmap_locked((uintptr_t)p_batch_entry->start,p_batch_entry->length); break;
@@ -402,6 +423,9 @@ static ABI int32_t batch_map2(BatchEntry *p_entries, int c_entries, int *p_proce
     }
     write_unlock();
     flush_hooks();
+    for (int i=0; i<is_done; ++i)
+        if (p_copy[i].operation==0 || p_copy[i].operation==3) p_entries[i].start=p_copy[i].start;
+    free(p_copy);
     if (p_processed) *p_processed=is_done;
     return result;
 }
@@ -411,8 +435,9 @@ static ABI int32_t batch_map(BatchEntry *p_entries, int c_entries, int *p_proces
 static ABI int32_t available_flexible_size(uint64_t *p_out) {
     if (!p_out) return INVALID;
     read_lock();
-    *p_out=FLEXIBLE_SIZE-g_cb_flexible;
+    const uint64_t cb_available=FLEXIBLE_SIZE-g_cb_flexible;
     read_unlock();
+    *p_out=cb_available;
     return 0;
 }
 static ABI int32_t configured_flexible_size(uint64_t *p_out) {
