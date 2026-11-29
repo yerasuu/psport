@@ -91,6 +91,8 @@ enum class NumberClass : u8 {
 enum class CompSwizzle : u8 {
     Zero = 0,
     One = 1,
+    RawOne = 2,
+    Reserved3 = 3,
     Red = 4,
     Green = 5,
     Blue = 6,
@@ -101,11 +103,13 @@ enum class NumberConversion : u32 {
     None = 0,
     UintToUscaled = 1,
     SintToSscaled = 2,
-    UnormToUbnorm = 3,
+    UnormToUbnormNz = 3,
     Sint8ToSnormNz = 4,
     Sint16ToSnormNz = 5,
     Uint32ToUnorm = 6,
     SrgbToNorm = 7,
+    Unorm8ToUbnorm = 8,
+    Unorm16ToUbnorm = 9,
 };
 
 union CompMapping {
@@ -121,6 +125,14 @@ union CompMapping {
         return array == other.array;
     }
 
+    CompSwizzle Get(u32 i) const {
+        return array[i];
+    }
+
+    void Set(u32 i, CompSwizzle swizzle) {
+        array[i] = swizzle;
+    }
+
     template <typename T>
     [[nodiscard]] std::array<T, 4> Apply(const std::array<T, 4>& data) const {
         return {
@@ -134,7 +146,7 @@ union CompMapping {
     [[nodiscard]] u32 ApplyMask(u32 mask) const {
         u32 swizzled_mask{};
         for (u32 i = 0; i < 4; ++i) {
-            swizzled_mask |= ((mask >> i) & 1) << Map(i);
+            swizzled_mask |= ((mask >> Map(i)) & 1) << i;
         }
         return swizzled_mask;
     }
@@ -242,6 +254,7 @@ constexpr NumberFormat RemapNumberFormat(const NumberFormat format, const DataFo
     case NumberFormat::SnormNz:
         return NumberFormat::Sint;
     case NumberFormat::Ubnorm:
+    case NumberFormat::UbnormNz:
         return NumberFormat::Unorm;
     case NumberFormat::Float:
         if (data_format == DataFormat::Format8) {
@@ -253,66 +266,6 @@ constexpr NumberFormat RemapNumberFormat(const NumberFormat format, const DataFo
         [[fallthrough]];
     default:
         return format;
-    }
-}
-
-constexpr CompMapping RemapSwizzle(const DataFormat format, const CompMapping swizzle) {
-    switch (format) {
-    case DataFormat::Format1_5_5_5:
-    case DataFormat::Format11_11_10: {
-        CompMapping result;
-        result.r = swizzle.b;
-        result.g = swizzle.g;
-        result.b = swizzle.r;
-        result.a = swizzle.a;
-        return result;
-    }
-    case DataFormat::Format10_10_10_2: {
-        CompMapping result;
-        result.r = swizzle.a;
-        result.g = swizzle.b;
-        result.b = swizzle.g;
-        result.a = swizzle.r;
-        return result;
-    }
-    case DataFormat::Format4_4_4_4: {
-        // Remap to a more supported component order.
-        CompMapping result;
-        result.r = swizzle.g;
-        result.g = swizzle.b;
-        result.b = swizzle.a;
-        result.a = swizzle.r;
-        return result;
-    }
-    case DataFormat::Format5_6_5: {
-        // Remap to a more supported component order.
-        CompMapping result;
-        result.r = swizzle.b;
-        result.g = swizzle.g;
-        result.b = swizzle.r;
-        result.a = swizzle.a;
-        return result;
-    }
-    case DataFormat::Format8:
-    case DataFormat::Format16:
-    case DataFormat::Format32: {
-        // PS4 single-channel formats expose the texel as either R or A depending on dst_sel,
-        // but Vulkan single-channel formats expose it only via R. Redirect any selector
-        // that points at Alpha to Red so the texel is read correctly.
-        CompMapping result = swizzle;
-        const auto remap_alpha_to_red = [](CompSwizzle& c) {
-            if (c == CompSwizzle::Alpha) {
-                c = CompSwizzle::Red;
-            }
-        };
-        remap_alpha_to_red(result.r);
-        remap_alpha_to_red(result.g);
-        remap_alpha_to_red(result.b);
-        remap_alpha_to_red(result.a);
-        return result;
-    }
-    default:
-        return swizzle;
     }
 }
 
@@ -347,8 +300,23 @@ constexpr NumberConversion MapNumberConversion(const NumberFormat num_fmt,
         return NumberConversion::UintToUscaled;
     case NumberFormat::Sscaled:
         return NumberConversion::SintToSscaled;
-    case NumberFormat::Ubnorm:
-        return NumberConversion::UnormToUbnorm;
+    case NumberFormat::Ubnorm: {
+        switch (data_fmt) {
+        case DataFormat::Format8:
+        case DataFormat::Format8_8:
+        case DataFormat::Format8_8_8_8:
+        case DataFormat::FormatBc5:
+            return NumberConversion::Unorm8ToUbnorm;
+        case DataFormat::Format16:
+        case DataFormat::Format16_16:
+        case DataFormat::Format16_16_16_16:
+            return NumberConversion::Unorm16ToUbnorm;
+        default:
+            return NumberConversion::UnormToUbnormNz;
+        }
+    }
+    case NumberFormat::UbnormNz:
+        return NumberConversion::UnormToUbnormNz;
     case NumberFormat::SnormNz: {
         switch (data_fmt) {
         case DataFormat::Format8:

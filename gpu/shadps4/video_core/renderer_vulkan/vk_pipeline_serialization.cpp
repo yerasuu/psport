@@ -14,9 +14,9 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-static constexpr u32 ShaderBinaryVersion = 17u; // psport: shadPS4 recompiler fixes to a575ac2843
-static constexpr u32 ShaderMetaVersion = 15u; // psport: ImageResource::post_op_dw1_mask
-static constexpr u32 PipelineKeyVersion = 8u; // psport: GraphicsPipelineKey without padding
+static constexpr u32 ShaderBinaryVersion = 18u; // psport: alpha to mask, swizzles, DS f32 min/max
+static constexpr u32 ShaderMetaVersion = 16u; // psport: alpha to mask runtime info, spec formats
+static constexpr u32 PipelineKeyVersion = 9u; // psport: GraphicsPipelineKey::sample_mask
 
 using XfbSource = std::optional<Shader::CopyShaderData::StreamOutBuffer>;
 

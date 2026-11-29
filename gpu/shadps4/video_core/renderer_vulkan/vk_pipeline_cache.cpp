@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -253,6 +254,49 @@ const Shader::RuntimeInfo* PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                                (stencil_ref_export_enable << 1) |
                                (regs.depth_shader_control.mask_export_enable << 2) |
                                (regs.depth_shader_control.coverage_to_mask_enable << 3);
+        const u32 sample_bits = (1u << (1u << regs.aa_config.msaa_num_samples)) - 1u;
+        std::array<u16, 4> aa_mask;
+        for (u32 pixel = 0; pixel < 4; ++pixel) {
+            aa_mask[pixel] = regs.aa_mask.pixel[pixel] & sample_bits;
+        }
+        info.hw.fs.aa_mask_per_pixel =
+            !std::ranges::all_of(aa_mask, [&](u16 mask) { return mask == aa_mask[0]; });
+        info.hw.fs.aa_mask = info.hw.fs.aa_mask_per_pixel ? aa_mask : std::array<u16, 4>{};
+        const auto mrt0_export_format = regs.color_export_format.GetFormat(0);
+        const bool is_mrt0_alpha = mrt0_export_format >= AmdGpu::ShaderExportFormat::AR_32 &&
+                                   mrt0_export_format <= AmdGpu::ShaderExportFormat::ABGR_32;
+        const bool is_alpha_to_mask =
+            regs.alpha_to_mask.enable && !regs.depth_shader_control.alpha_to_mask_disable;
+        info.hw.fs.alpha_to_mask_enable =
+            is_alpha_to_mask && is_mrt0_alpha &&
+            (regs.color_shader_mask.GetMask(0) & AmdGpu::ColorBufferMask::ComponentA) != 0;
+        if (is_alpha_to_mask && !info.hw.fs.alpha_to_mask_enable) {
+            LOG_ERROR_COUNTED(Render_Vulkan,
+                              "Alpha to mask with MRT0 exporting no alpha (export format {}, "
+                              "CB_SHADER_MASK {:#x}), drawn without coverage",
+                              u32(mrt0_export_format), regs.color_shader_mask.GetMask(0));
+        }
+        info.hw.fs.coverage_to_mask_enable = regs.depth_shader_control.coverage_to_mask_enable;
+        const bool is_mask_from_shader =
+            info.hw.fs.alpha_to_mask_enable || info.hw.fs.coverage_to_mask_enable;
+        info.hw.fs.msaa_num_samples =
+            is_mask_from_shader || regs.depth_shader_control.mask_export_enable
+                ? regs.aa_config.msaa_num_samples
+                : 0;
+        info.hw.fs.mask_export_num_samples = regs.depth_shader_control.mask_export_enable
+                                                 ? regs.depth_eqaa.mask_export_num_samples
+                                                 : 0;
+        info.hw.fs.alpha_to_mask_num_samples =
+            is_mask_from_shader ? std::min<u32>(regs.depth_eqaa.alpha_to_mask_num_samples, 4) : 0;
+        info.hw.fs.alpha_to_mask_eqaa_disable =
+            is_mask_from_shader && regs.depth_eqaa.alpha_to_mask_eqaa_disable;
+        u32 alpha_to_mask_offsets = 0;
+        for (u32 pixel = 0; is_mask_from_shader && pixel < 4; ++pixel) {
+            alpha_to_mask_offsets |= regs.alpha_to_mask.Offset(pixel) << (3 * pixel);
+        }
+        info.hw.fs.alpha_to_mask_offsets = alpha_to_mask_offsets;
+        info.hw.fs.mrt0_export_format =
+            is_mask_from_shader ? mrt0_export_format : AmdGpu::ShaderExportFormat::Zero;
         const auto& cb0_blend = regs.blend_control[0];
         if (cb0_blend.enable) {
             info.hw.fs.dual_source_blending =
@@ -841,6 +885,10 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     key.logic_op = regs.color_control.rop3;
     key.depth_samples = db_enabled ? regs.depth_buffer.NumSamples() : 1;
     key.num_samples = key.depth_samples;
+    key.sample_mask = 0;
+    for (const u16 pixel_mask : regs.aa_mask.pixel) {
+        key.sample_mask |= pixel_mask;
+    }
     key.cb_shader_mask = regs.color_shader_mask;
 
     const bool skip_cb_binding =
@@ -875,7 +923,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
         const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+        if (!col_buf ||
+            !(regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb))) {
             // No attachment bound or writing to it is disabled.
             continue;
         }
@@ -895,19 +944,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
              bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
             bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
-    }
-
-    // psport: the DB takes alpha-to-mask coverage from MRT0's exported alpha even when no color
-    // target is written (alpha-tested depth pre-passes), so MRT0 keeps its export for
-    // alphaToCoverageEnable to read; its attachment format stays undefined and gets no view.
-    const bool is_alpha_to_mask =
-        regs.alpha_to_mask.enable && !regs.depth_shader_control.alpha_to_mask_disable;
-    if (is_alpha_to_mask &&
-        key.color_buffers[0].export_format == AmdGpu::ShaderExportFormat::Zero) {
-        auto& color_buffer = key.color_buffers[0];
-        color_buffer.num_format = AmdGpu::NumberFormat::Float;
-        color_buffer.export_format = regs.color_export_format.GetFormat(0);
-        color_buffer.swizzle = AmdGpu::IdentityMapping;
     }
 
     // Compile and bind shader stages
@@ -971,7 +1007,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     bool all_color_samples_same = true;
     for (s32 cb = 0; cb < key.num_color_attachments && !skip_cb_binding; ++cb) {
         const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        const u32 target_mask =
+            regs.color_target_mask.GetMask(cb) & regs.color_shader_mask.GetMask(cb);
         if (!col_buf || !target_mask) {
             continue;
         }
@@ -1022,23 +1059,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             all_color_samples_same && depth_mismatch && !instance.IsMixedDepthSamplesSupported()) {
             key.color_samples.fill(key.depth_samples);
             key.num_samples = key.depth_samples;
-        }
-    }
-
-    if (is_alpha_to_mask) {
-        const auto* fs_info = sel.infos[static_cast<u32>(Shader::SwStage::Fragment)];
-        const auto& mrt0 = key.color_buffers[0];
-        const bool has_alpha = fs_info && (key.mrt_mask & 1u) != 0 &&
-                               fs_info->stores.Get(Shader::IR::Attribute::RenderTarget0, 3);
-        if (!has_alpha) {
-            LOG_ERROR_COUNTED(Render_Vulkan,
-                              "Alpha to mask without an MRT0 alpha export, drawn without coverage");
-        } else if (mrt0.swizzle.Map(3) != 3 || AmdGpu::IsInteger(mrt0.num_format)) {
-            LOG_ERROR_COUNTED(Render_Vulkan,
-                              "Alpha to mask on an MRT0 whose alpha is swizzled or integer, drawn "
-                              "without coverage");
-        } else {
-            key.alpha_to_coverage = 1;
         }
     }
 
@@ -1366,7 +1386,8 @@ bool BuildSpecKey(const Shader::Info& info, const Shader::Profile& profile,
                     out_key.push_back(0);
                     continue;
                 }
-                out_key.push_back(1 | u32(AmdGpu::GetNumberClass(sharp.GetNumberFmt())) << 1);
+                out_key.push_back(1 | u32(AmdGpu::GetNumberClass(sharp.GetNumberFmt())) << 1 |
+                                  u32(sharp.data_format) << 8);
                 push_mapping(sharp.DstSelect());
             }
         }
@@ -1383,7 +1404,7 @@ bool BuildSpecKey(const Shader::Info& info, const Shader::Profile& profile,
         out_key.push_back(1 | u32(is_paged) << 1 | u32(sharp.swizzle_enable) << 2);
         out_key.push_back(sharp.GetStride());
         if (desc.is_formatted) {
-            out_key.push_back(u32(sharp.GetDataFmt()) | u32(sharp.GetNumberFmt()) << 8);
+            out_key.push_back(u32(sharp.data_format) | u32(sharp.GetNumberFmt()) << 8);
             push_mapping(sharp.DstSelect());
             out_key.push_back(u32(sharp.GetNumberConversion()));
         }
@@ -1403,6 +1424,7 @@ bool BuildSpecKey(const Shader::Info& info, const Shader::Profile& profile,
         out_key.push_back(1 | u32(AmdGpu::IsInteger(num_fmt)) << 1 | u32(sharp.IsCube()) << 2 |
                           u32(is_srgb) << 3 | u32(sharp.GetViewType(desc.is_array)) << 8);
         if (desc.is_written) {
+            out_key.push_back(u32(sharp.data_format));
             push_mapping(sharp.DstSelect());
         }
         out_key.push_back(u32(sharp.GetNumberConversion()));

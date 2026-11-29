@@ -93,6 +93,8 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::SharedAtomicUMin32:
     case Opcode::SharedAtomicSMax32:
     case Opcode::SharedAtomicUMax32:
+    case Opcode::SharedAtomicFMin32:
+    case Opcode::SharedAtomicFMax32:
     case Opcode::SharedAtomicInc32:
     case Opcode::SharedAtomicDec32:
     case Opcode::SharedAtomicAnd32:

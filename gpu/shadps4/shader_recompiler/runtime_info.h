@@ -199,7 +199,7 @@ static constexpr u32 MaxColorBuffers = 8;
 struct PsColorBuffer {
     AmdGpu::DataFormat data_format : 6;
     AmdGpu::NumberFormat num_format : 4;
-    AmdGpu::NumberConversion num_conversion : 3;
+    AmdGpu::NumberConversion num_conversion : 4;
     AmdGpu::ShaderExportFormat export_format : 4;
     // GCN applies blend factors to min/max ops while Vulkan ignores them. For the self-scaled
     // pattern min/max(src*src, dst*dst) the shader squares its color output instead, keeping
@@ -241,6 +241,16 @@ struct HwFragmentRuntimeInfo {
     bool depth_before_shader{false};
     /// psport: writes the object motion vector to MotionVectors::Output; 0 when off.
     u8 motion_location{};
+    bool alpha_to_mask_enable{false};
+    bool coverage_to_mask_enable{false};
+    bool alpha_to_mask_eqaa_disable{false};
+    bool aa_mask_per_pixel{false};
+    u8 alpha_to_mask_num_samples{};
+    u8 msaa_num_samples{};
+    u8 mask_export_num_samples{};
+    AmdGpu::ShaderExportFormat mrt0_export_format{};
+    u32 alpha_to_mask_offsets{};
+    std::array<u16, 4> aa_mask{};
 
     bool operator==(const HwFragmentRuntimeInfo& other) const noexcept {
         return std::ranges::equal(color_buffers, other.color_buffers) &&
@@ -252,6 +262,15 @@ struct HwFragmentRuntimeInfo {
                clip_distance_emulation == other.clip_distance_emulation &&
                depth_before_shader == other.depth_before_shader &&
                motion_location == other.motion_location &&
+               alpha_to_mask_enable == other.alpha_to_mask_enable &&
+               coverage_to_mask_enable == other.coverage_to_mask_enable &&
+               alpha_to_mask_eqaa_disable == other.alpha_to_mask_eqaa_disable &&
+               alpha_to_mask_num_samples == other.alpha_to_mask_num_samples &&
+               msaa_num_samples == other.msaa_num_samples &&
+               alpha_to_mask_offsets == other.alpha_to_mask_offsets &&
+               mrt0_export_format == other.mrt0_export_format &&
+               aa_mask_per_pixel == other.aa_mask_per_pixel && aa_mask == other.aa_mask &&
+               mask_export_num_samples == other.mask_export_num_samples &&
                std::ranges::equal(inputs.begin(), inputs.begin() + num_inputs, other.inputs.begin(),
                                   other.inputs.begin() + num_inputs);
     }

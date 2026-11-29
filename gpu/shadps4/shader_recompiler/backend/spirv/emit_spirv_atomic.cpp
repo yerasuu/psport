@@ -262,6 +262,22 @@ Id EmitSharedAtomicSMax64(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU64(ctx, offset, value, &Sirit::Module::OpAtomicSMax);
 }
 
+// psport: always the integer fallback, since shaderSharedFloat32AtomicMinMax would need a float
+// alias of shared memory (and of its storage-buffer lowering) that the integer accesses lack.
+static Id SharedAtomicFMinMax(EmitContext& ctx, Id offset, Id value, bool is_min) {
+    const Id index{ctx.OpShiftRightLogical(ctx.U32[1], offset, ctx.ConstU32(2U))};
+    const Id pointer{ctx.EmitSharedMemoryAccess(ctx.shared_u32, ctx.shared_memory_u32, index)};
+    return ctx.OpBitcast(ctx.F32[1], FMinMaxFallback(ctx, pointer, value, is_min));
+}
+
+Id EmitSharedAtomicFMax32(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicFMinMax(ctx, offset, value, false);
+}
+
+Id EmitSharedAtomicFMin32(EmitContext& ctx, Id offset, Id value) {
+    return SharedAtomicFMinMax(ctx, offset, value, true);
+}
+
 Id EmitSharedAtomicUMin32(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU32(ctx, offset, value, &Sirit::Module::OpAtomicUMin);
 }

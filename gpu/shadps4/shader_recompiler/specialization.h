@@ -16,6 +16,7 @@ namespace Shader {
 struct VsAttribSpecialization {
     u32 divisor{};
     AmdGpu::NumberClass num_class{};
+    AmdGpu::DataFormat data_format{};
     AmdGpu::CompMapping dst_select{};
 
     bool operator==(const VsAttribSpecialization&) const = default;
@@ -51,6 +52,7 @@ struct ImageSpecialization {
     bool is_storage = false;
     bool is_cube = false;
     bool is_srgb = false;
+    AmdGpu::DataFormat data_format{};
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
     // FIXME any pipeline cache changes needed?
@@ -120,6 +122,7 @@ struct StageSpecialization {
                                                            : 1);
                              }
                              spec.num_class = AmdGpu::GetNumberClass(sharp.GetNumberFmt());
+                             spec.data_format = AmdGpu::DataFormat(sharp.data_format);
                              spec.dst_select = sharp.DstSelect();
                          });
         }
@@ -131,7 +134,7 @@ struct StageSpecialization {
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
                          if (spec.is_formatted) {
-                             spec.data_format = static_cast<u32>(sharp.GetDataFmt());
+                             spec.data_format = sharp.data_format;
                              spec.num_format = static_cast<u32>(sharp.GetNumberFmt());
                              spec.dst_select = sharp.DstSelect();
                              spec.num_conversion = sharp.GetNumberConversion();
@@ -148,6 +151,7 @@ struct StageSpecialization {
                          spec.is_storage = desc.is_written;
                          spec.is_cube = sharp.IsCube();
                          if (spec.is_storage) {
+                             spec.data_format = AmdGpu::DataFormat(sharp.data_format);
                              spec.dst_select = sharp.DstSelect();
                          } else {
                              spec.is_srgb = sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb;

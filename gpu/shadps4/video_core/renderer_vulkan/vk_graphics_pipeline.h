@@ -54,7 +54,6 @@ struct GraphicsPipelineKey {
             AmdGpu::DepthBuffer::ZFormat z_format : 2;
             AmdGpu::DepthBuffer::StencilFormat stencil_format : 1;
             u32 depth_clamp_enable : 1;
-            u32 alpha_to_coverage : 1;
         };
         u32 depth_bits;
     };
@@ -68,7 +67,7 @@ struct GraphicsPipelineKey {
         };
         u32 raster_bits;
     };
-    u32 unused_tail;
+    vk::SampleMask sample_mask;
 
     GraphicsPipelineKey() {
         std::memset(this, 0, sizeof(*this));
@@ -85,7 +84,7 @@ struct GraphicsPipelineKey {
 static_assert(sizeof(GraphicsPipelineKey) == 352 &&
                   offsetof(GraphicsPipelineKey, mrt_mask) ==
                       offsetof(GraphicsPipelineKey, unused_after_samples) + 2 &&
-                  offsetof(GraphicsPipelineKey, unused_tail) + sizeof(u32) ==
+                  offsetof(GraphicsPipelineKey, sample_mask) + sizeof(vk::SampleMask) ==
                       sizeof(GraphicsPipelineKey),
               "GraphicsPipelineKey has padding, which its hash, compare and save would read");
 

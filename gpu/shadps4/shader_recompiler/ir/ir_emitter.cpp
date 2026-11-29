@@ -335,6 +335,14 @@ U32U64 IREmitter::SharedAtomicIMin(const U32& address, const U32U64& data, bool 
     }
 }
 
+F32 IREmitter::SharedAtomicFMin(const U32& address, const F32& data, bool is_gds) {
+    return Inst<F32>(Opcode::SharedAtomicFMin32, Flags{is_gds}, address, data);
+}
+
+F32 IREmitter::SharedAtomicFMax(const U32& address, const F32& data, bool is_gds) {
+    return Inst<F32>(Opcode::SharedAtomicFMax32, Flags{is_gds}, address, data);
+}
+
 U32U64 IREmitter::SharedAtomicIMax(const U32& address, const U32U64& data, bool is_signed,
                                    bool is_gds) {
     switch (data.Type()) {

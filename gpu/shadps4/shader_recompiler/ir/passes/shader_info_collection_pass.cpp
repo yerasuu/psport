@@ -48,6 +48,8 @@ void Visit(Info& info, const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicUMin32:
     case IR::Opcode::SharedAtomicSMax32:
     case IR::Opcode::SharedAtomicUMax32:
+    case IR::Opcode::SharedAtomicFMin32:
+    case IR::Opcode::SharedAtomicFMax32:
     case IR::Opcode::SharedAtomicInc32:
     case IR::Opcode::SharedAtomicDec32:
     case IR::Opcode::SharedAtomicAnd32:

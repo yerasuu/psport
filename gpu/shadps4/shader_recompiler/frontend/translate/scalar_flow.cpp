@@ -28,7 +28,6 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_WAITCNT:
     case Opcode::S_SLEEP:
     case Opcode::S_NOP:
-    case Opcode::S_ENDPGM:
     case Opcode::S_CBRANCH_EXECZ:
     case Opcode::S_CBRANCH_SCC0:
     case Opcode::S_CBRANCH_SCC1:
@@ -36,6 +35,13 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_CBRANCH_VCCZ:
     case Opcode::S_CBRANCH_EXECNZ:
     case Opcode::S_BRANCH:
+        return;
+    case Opcode::S_ENDPGM:
+        // The valid mask only drops the pixel's exports, so it applies once the program ends;
+        // a discard at the export would also cancel the memory writes that follow it.
+        if (info.hw_stage == HwStage::Fragment && valid_mask_exported) {
+            ir.Discard(ir.LogicalNot(ir.GetExec()));
+        }
         return;
     case Opcode::S_SENDMSG:
         S_SENDMSG(inst);

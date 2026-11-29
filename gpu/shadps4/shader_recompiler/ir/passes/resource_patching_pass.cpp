@@ -615,6 +615,12 @@ void PatchGlobalDataShareAccess(IR::Inst& inst, Info& info, Descriptors& descrip
             ir.BufferAtomicIMax(handle, address_dwords, inst.Arg(1), is_signed, {}));
         break;
     }
+    case IR::Opcode::SharedAtomicFMin32:
+        inst.ReplaceUsesWith(ir.BufferAtomicFMin(handle, address_dwords, inst.Arg(1), {}));
+        break;
+    case IR::Opcode::SharedAtomicFMax32:
+        inst.ReplaceUsesWith(ir.BufferAtomicFMax(handle, address_dwords, inst.Arg(1), {}));
+        break;
     case IR::Opcode::SharedAtomicInc32:
         inst.ReplaceUsesWith(ir.BufferAtomicInc(handle, address_dwords, {}));
         break;
@@ -1039,14 +1045,14 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
     const auto ms = has_ms ? IR::U32{arg} : IR::U32{};
 
     const auto is_storage = image_res.is_written;
+    const bool is_integer = AmdGpu::IsInteger(image.GetNumberFmt());
     if (inst.GetOpcode() == IR::Opcode::ImageRead) {
-        auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
+        const auto texel = ir.ImageRead(image_handle, coords, lod, ms, inst_info);
+        auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
         if (is_storage) {
             // Storage image requires shader swizzle.
-            texel = ApplySwizzle(ir, texel, image.DstSelect());
+            converted = ApplySwizzle(ir, converted, image.LoadSwizzle(), is_integer);
         }
-        const auto converted =
-            ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
         inst.ReplaceUsesWith(converted);
     } else {
         inst.SetArg(1, coords);
@@ -1057,7 +1063,7 @@ void PatchImageArgs(IR::Inst& inst, Info& info) {
             auto texel = inst.Arg(4);
             if (is_storage) {
                 // Storage image requires shader swizzle.
-                texel = ApplySwizzle(ir, texel, image.DstSelect().Inverse());
+                texel = ApplySwizzle(ir, texel, image.StoreSwizzle(), is_integer);
             }
             const auto converted =
                 ApplyWriteNumberConversionVec4(ir, texel, image.GetNumberConversion());

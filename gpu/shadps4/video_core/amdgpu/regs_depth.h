@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 
 #include "common/assert.h"
 #include "common/types.h"
@@ -42,6 +43,17 @@ struct DepthShaderControl {
 
 struct AlphaToMask {
     u32 enable : 1;
+    u32 : 7;
+    u32 offset0 : 2;
+    u32 offset1 : 2;
+    u32 offset2 : 2;
+    u32 offset3 : 2;
+    u32 offset_round : 1;
+
+    u32 Offset(u32 pixel) const {
+        const std::array<u32, 4> offsets{offset0, offset1, offset2, offset3};
+        return 2 * offsets[pixel] + offset_round;
+    }
 };
 
 enum class CompareFunc : u32 {
@@ -183,8 +195,8 @@ struct DepthRenderOverride {
 };
 
 struct Eqaa {
-    u32 max_anchor_samples : 1;
-    u32 : 3;
+    u32 max_anchor_samples : 3;
+    u32 : 1;
     u32 ps_iter_samples : 3;
     u32 : 1;
     u32 mask_export_num_samples : 3;
