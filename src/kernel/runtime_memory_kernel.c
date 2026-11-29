@@ -29,6 +29,25 @@ enum { LISTED_FLEXIBLE_MAPS=8 };
 
 static int trace_memory(void) { static int s_is_enabled=-1; if (s_is_enabled<0) s_is_enabled=runtime_env("PS_TRACE_MEM",NULL)!=NULL; return s_is_enabled; }
 static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
+/* libkernel checks these arguments itself before the map system calls (REA, kb #1769). */
+enum { SDK_FIXED_NEEDS_ADDRESS=0x01700000, FLEXIBLE_MAP_FLAGS=0x400090, DIRECT_MAP_FLAGS=0x600490 };
+static _Atomic uint64_t s_c_refused_arguments, s_c_fixed_at_null;
+static int32_t refuse_argument(const char *sz_call, const char *sz_reason, uint64_t value) {
+    atomic_fetch_add(&s_c_refused_arguments,1);
+    fprintf(stderr,"Runtime: %s refused: %s (%#" PRIx64 "), EINVAL\n", sz_call, sz_reason, value);
+    return INVALID;
+}
+/* Titles built before SDK 1.70 may map MAP_FIXED at address 0: libkernel warns, drops MAP_FIXED
+ * and maps anywhere, so those titles keep working. */
+static int32_t check_fixed_at_null(const char *sz_call, void *const *pp_inout, int *p_flags) {
+    if (!pp_inout || *pp_inout || !(*p_flags & MAP_FIXED_FLAG)) return 0;
+    const uint32_t sdk=runtime_process_sdk_version();
+    if (sdk>=SDK_FIXED_NEEDS_ADDRESS) return refuse_argument(sz_call,"MAP_FIXED at address 0",(uint64_t)(uint32_t)*p_flags);
+    atomic_fetch_add(&s_c_fixed_at_null,1);
+    printf("Runtime: %s: map(addr=0, flags=MAP_FIXED) from SDK %#x, placed anywhere\n", sz_call, sdk);
+    *p_flags&=~MAP_FIXED_FLAG;
+    return 0;
+}
 static int block_type(uint64_t phys) {
     for (int i=0;i<LIMIT;++i)
         if (s_blocks[i].used && phys>=s_blocks[i].start && phys-s_blocks[i].start<s_blocks[i].cb_block) return s_blocks[i].type;
@@ -93,6 +112,10 @@ static int32_t map_direct_locked(void **pp_out, uint64_t cb_range, int prot, int
 }
 static ABI int32_t direct_map(void **pp_out, uint64_t cb_range, int prot, int flags, int64_t physical, uint64_t alignment) {
     void *p_at=pp_out ? *pp_out : NULL;
+    if (flags & ~DIRECT_MAP_FLAGS) return refuse_argument("sceKernelMapDirectMemory","flags",(uint64_t)(uint32_t)flags);
+    if ((uintptr_t)p_at%PAGE) return refuse_argument("sceKernelMapDirectMemory","address not 16 KiB aligned",(uintptr_t)p_at);
+    const int32_t refused=check_fixed_at_null("sceKernelMapDirectMemory",pp_out,&flags);
+    if (refused) return refused;
     write_lock();
     int32_t result=map_direct_locked(pp_out ? &p_at : NULL,cb_range,prot,flags,physical,alignment);
     write_unlock();
@@ -197,8 +220,13 @@ static ABI int32_t map_flexible(void **pp_inout, uint64_t cb_range, int prot, in
                c_flexible_maps, in_use, LISTED_FLEXIBLE_MAPS);
     return result;
 }
+static ABI int32_t kernel_map_flexible(void **pp_inout, uint64_t cb_range, int prot, int flags) {
+    if (flags & ~FLEXIBLE_MAP_FLAGS) return refuse_argument("sceKernelMapFlexibleMemory","flags",(uint64_t)(uint32_t)flags);
+    const int32_t refused=check_fixed_at_null("sceKernelMapFlexibleMemory",pp_inout,&flags);
+    return refused ? refused : map_flexible(pp_inout,cb_range,prot,flags);
+}
 static ABI int32_t map_flexible_named(void **pp_inout, uint64_t cb_range, int prot, int flags, const char *sz_name) {
-    (void)sz_name; return map_flexible(pp_inout,cb_range,prot,flags);
+    (void)sz_name; return kernel_map_flexible(pp_inout,cb_range,prot,flags);
 }
 static ABI int32_t release_flexible(void *p_address, uint64_t cb_range) { return direct_unmap(p_address,cb_range); }
 /* mmap (sceKernelMmap, and POSIX mmap over it): the game's libc grows its malloc heap with
@@ -285,6 +313,13 @@ static ABI int32_t reserve_range(void **pp_inout, uint64_t cb_range, int flags, 
     *pp_inout=p_at;
     if (trace_memory()) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", p_at, cb_range);
     return 0;
+}
+static ABI int32_t kernel_reserve_range(void **pp_inout, uint64_t cb_range, int flags, uint64_t alignment) {
+    if (flags & ~FLEXIBLE_MAP_FLAGS) return refuse_argument("sceKernelReserveVirtualRange","flags",(uint64_t)(uint32_t)flags);
+    if (pp_inout && (uintptr_t)*pp_inout%PAGE)
+        return refuse_argument("sceKernelReserveVirtualRange","address not 16 KiB aligned",(uintptr_t)*pp_inout);
+    const int32_t refused=check_fixed_at_null("sceKernelReserveVirtualRange",pp_inout,&flags);
+    return refused ? refused : reserve_range(pp_inout,cb_range,flags,alignment);
 }
 static int32_t protect_locked(uintptr_t start, uint64_t cb_range, int prot, int type) {
     uintptr_t end=start+align_up(cb_range,PAGE);
@@ -559,8 +594,8 @@ static const RuntimeExport s_exports[]={
     {"sceKernelMapDirectMemory",direct_map}, {"sceKernelMapNamedDirectMemory",direct_map_named},
     {"sceKernelReleaseDirectMemory",direct_release}, {"sceKernelMunmap",direct_unmap}, {"munmap",direct_unmap},
     {"sceKernelCheckedReleaseDirectMemory",direct_checked_release},
-    {"sceKernelMapFlexibleMemory",map_flexible}, {"sceKernelMapNamedFlexibleMemory",map_flexible_named},
-    {"sceKernelReleaseFlexibleMemory",release_flexible}, {"sceKernelReserveVirtualRange",reserve_range},
+    {"sceKernelMapFlexibleMemory",kernel_map_flexible}, {"sceKernelMapNamedFlexibleMemory",map_flexible_named},
+    {"sceKernelReleaseFlexibleMemory",release_flexible}, {"sceKernelReserveVirtualRange",kernel_reserve_range},
     {"sceKernelMprotect",kernel_mprotect}, {"sceKernelQueryMemoryProtection",query_protection},
     {"sceKernelVirtualQuery",virtual_query}, {"sceKernelGetDirectMemoryType",direct_memory_type},
     {"sceKernelDirectMemoryQuery",direct_memory_query}, {"sceKernelSetVirtualRangeName",set_virtual_range_name},
@@ -581,6 +616,8 @@ void runtime_memory_report(void) {
     printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",
            s_c_allocations, s_c_maps, s_cb_live, POOL_SIZE);
     printf("Runtime: virtual ranges reserved=%zu\n", s_c_reservations);
+    printf("Runtime: memory call arguments refused=%" PRIu64 ", MAP_FIXED at address 0 placed anywhere=%" PRIu64 "\n",
+           atomic_load(&s_c_refused_arguments), atomic_load(&s_c_fixed_at_null));
     printf("Runtime: memory protects=%zu, queries=%zu, regions=%zu\n", s_c_protects, s_c_queries, g_c_vmas);
 }
 void runtime_memory_flexible_report(void) {
