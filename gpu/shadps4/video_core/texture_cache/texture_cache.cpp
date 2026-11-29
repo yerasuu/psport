@@ -473,30 +473,36 @@ void TextureCache::WatchImage(const Image& image, const char* what) {
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size, bool is_whole_image_only) {
     std::scoped_lock lock{mutex};
-    // psport: only an image starting at `address` is affected, so the images over its first byte
-    // are all there is to look at (the whole range was walked for every GPU write binding).
-    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
-        static const bool log = std::getenv("PS_IMAGE_SYNC_LOG") != nullptr;
-        if (log) {
-            static std::atomic<u32> printed{0};
-            if (printed.fetch_add(1) < 200) {
-                std::printf("Image sync: GPU write %#llx+%#llx over image %#llx %ux%u fmt %u flags %#x%s\n",
-                            (unsigned long long)address, (unsigned long long)max_size,
-                            (unsigned long long)image.info.guest_address, image.info.size.width,
-                            image.info.size.height, u32(image.info.pixel_format), u32(image.flags),
-                            image.info.guest_address == address ? "" : " (not at its start: kept)");
+    // psport: only images starting at `address` or right after one marked here are affected (the
+    // chroma planes after a luma plane), so the images over each start's first byte are all there
+    // is to look at (the whole range was walked for every GPU write binding).
+    const VAddr end = address + max_size;
+    VAddr next = address;
+    while (next < end) {
+        VAddr next_end = 0;
+        ForEachImageInRegion(next, 1, [&](ImageId image_id, Image& image) {
+            static const bool log = std::getenv("PS_IMAGE_SYNC_LOG") != nullptr;
+            if (log) {
+                static std::atomic<u32> printed{0};
+                if (printed.fetch_add(1) < 200) {
+                    std::printf("Image sync: GPU write %#llx+%#llx over image %#llx %ux%u fmt %u flags %#x%s\n",
+                                (unsigned long long)address, (unsigned long long)max_size,
+                                (unsigned long long)image.info.guest_address, image.info.size.width,
+                                image.info.size.height, u32(image.info.pixel_format), u32(image.flags),
+                                image.info.guest_address == next ? "" : " (not at its start: kept)");
+                }
             }
-        }
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
-        if (image.info.guest_address != address ||
-            (is_whole_image_only && image.info.guest_size > max_size)) {
-            return;
-        }
-        // Ensure image is reuploaded when accessed again.
-        WatchImage(image, "GPU write (marked for refresh)");
-        image.flags |= ImageFlagBits::GpuDirty;
-    });
+            if (image.info.guest_address != next ||
+                (is_whole_image_only && image.info.guest_size > end - next)) {
+                return;
+            }
+            // Ensure image is reuploaded when accessed again.
+            WatchImage(image, "GPU write (marked for refresh)");
+            image.flags |= ImageFlagBits::GpuDirty;
+            next_end = std::max<VAddr>(next_end, next + image.info.guest_size);
+        });
+        next = next_end > next ? next_end : end;
+    }
 }
 
 bool TextureCache::SyncsGpuWriteOverlap() {
