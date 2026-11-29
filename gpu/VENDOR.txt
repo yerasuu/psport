@@ -85,5 +85,6 @@ Backported from upstream 0614ce324b..a575ac2843 (kb #1762), recompiler and regis
   psport's alphaToCoverageEnable path. 62434bde85 Ubnorm/UbnormNz conversions (#5743). a575ac2843 load and store
   swizzles, video_core/amdgpu/swizzle.h (#5763); PsColorBuffer and the pipeline key keep psport's layout.
   e0558e2a15 DS_MIN_F32/DS_MAX_F32 (#5259), integer fallback only. 34a1d4dd92 (V_MOVREL bounds, #5134) not taken.
+  bf36bb1e47 with f46a693c80 append/mbcnt lane offset with EXEC halves in either order (#5669, #5689).
 Also backported after b4e7ae7: 124328bcd I/O event queue filters (#5192) in equeue.{h,cpp}, over the
   runtime's descriptor table (src/kernel/runtime_file.c) instead of the handle table and Core::Net.
