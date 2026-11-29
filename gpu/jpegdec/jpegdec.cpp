@@ -48,15 +48,15 @@ struct DecodeParam {
 struct ImageInfo {
     u32 image_width, image_height;
     u16 color_space, c_components;
-    u8 horizontal_sampling[4], vertical_sampling[4];
+    u8 component_ids[4], sampling_factors[4];
     u32 cb_coefficient, suggested_mode;
     u32 output_width, output_height;
 };
 static_assert(sizeof(ParseParam) == 16 && sizeof(DecodeParam) == 0x30 && sizeof(ImageInfo) == 0x24);
 
-enum ColorSpace : u16 { Grayscale = 2, YCbCr = 3, Cmyk = 4 };
+enum ColorSpace : u16 { Unknown = 0, YCbCr = 1, Grayscale = 2 };
 // The mode only scales the work memory; what it selects is not known, so every stream decodes in
-// either and the suggestion is the larger one for progressive streams.
+// either, whatever the suggested one.
 enum DecodeMode : u32 { DecodeModeSmall = 1, DecodeModeLarge = 2 };
 enum PixelFormat : u16 { R8G8B8A8 = 0, B8G8R8A8 = 1, Y8U8Y8V8 = 9, U8Y8V8Y8 = 10, Y8 = 11 };
 constexpr u32 kMaxImageWidth = 0xffff;
@@ -70,8 +70,8 @@ struct Decoder {
 struct JpegHeader {
     u32 width = 0, height = 0;
     u8 c_components = 0;
-    u8 horizontal_sampling[4] = {}, vertical_sampling[4] = {};
-    bool is_progressive = false;
+    u8 component_ids[4] = {}, horizontal_sampling[4] = {}, vertical_sampling[4] = {};
+    bool is_jfif = false, is_progressive = false;
 };
 
 static u32 RoundWorkWidth(u32 width) {
@@ -98,6 +98,8 @@ static s32 ParseFrameHeader(const u8* p_data, u32 cb_data, JpegHeader& header) {
         if (marker == 0xd9 || marker == 0xda) return ORBIS_JPEG_DEC_ERROR_INVALID_DATA;
         const u32 cb_segment = u32(p_data[off_marker + 2]) << 8 | p_data[off_marker + 3];
         if (cb_segment < 2 || off_marker + 2 + cb_segment > cb_data) return ORBIS_JPEG_DEC_ERROR_INVALID_DATA;
+        // The firmware takes any APP0 as JFIF without reading its contents.
+        if (marker == 0xe0) header.is_jfif = true;
         if (IsFrameHeader(marker)) {
             if (marker != 0xc0 && marker != 0xc1 && marker != 0xc2) return ORBIS_JPEG_DEC_ERROR_UNSUPPORT_DATA;
             const u8* p_segment = p_data + off_marker + 4;
@@ -105,15 +107,17 @@ static s32 ParseFrameHeader(const u8* p_data, u32 cb_data, JpegHeader& header) {
             header.height = u32(p_segment[1]) << 8 | p_segment[2];
             header.width = u32(p_segment[3]) << 8 | p_segment[4];
             header.c_components = p_segment[5];
-            if (p_segment[0] != 8 || !header.height || (header.c_components != 1 && header.c_components != 3 &&
-                                                        header.c_components != 4))
+            if (p_segment[0] != 8 || !header.height || !header.c_components || header.c_components > 4)
                 return ORBIS_JPEG_DEC_ERROR_UNSUPPORT_DATA;
             if (!header.width || cb_segment < 8u + 3u * header.c_components) return ORBIS_JPEG_DEC_ERROR_INVALID_DATA;
             for (u32 i = 0; i < header.c_components; ++i) {
+                header.component_ids[i] = p_segment[6 + i * 3];
                 header.horizontal_sampling[i] = p_segment[7 + i * 3] >> 4;
                 header.vertical_sampling[i] = p_segment[7 + i * 3] & 0xf;
                 if (!header.horizontal_sampling[i] || !header.vertical_sampling[i])
                     return ORBIS_JPEG_DEC_ERROR_INVALID_DATA;
+                if (header.horizontal_sampling[i] > 4 || header.vertical_sampling[i] > 4 || p_segment[8 + i * 3] > 3)
+                    return ORBIS_JPEG_DEC_ERROR_UNSUPPORT_DATA;
             }
             header.is_progressive = marker == 0xc2;
             return 0;
@@ -123,21 +127,46 @@ static s32 ParseFrameHeader(const u8* p_data, u32 cb_data, JpegHeader& header) {
     return ORBIS_JPEG_DEC_ERROR_INVALID_DATA;
 }
 
-// A progressive image keeps every block's 64 16-bit coefficients until its last scan.
+static u32 MaxHorizontalSampling(const JpegHeader& header) {
+    u32 max_horizontal = 1;
+    for (u32 i = 0; i < header.c_components; ++i)
+        max_horizontal = std::max<u32>(max_horizontal, header.horizontal_sampling[i]);
+    return max_horizontal;
+}
+
+// A progressive image keeps every block's 64 16-bit coefficients until its last scan; the 0x40 is
+// added because the firmware reports it on top (kb #1769).
 static u32 CountCoefficientBytes(const JpegHeader& header) {
     if (!header.is_progressive) return 0;
-    u32 max_horizontal = 1, max_vertical = 1;
-    for (u32 i = 0; i < header.c_components; ++i) {
-        max_horizontal = std::max<u32>(max_horizontal, header.horizontal_sampling[i]);
+    const u32 max_horizontal = MaxHorizontalSampling(header);
+    u32 max_vertical = 1;
+    for (u32 i = 0; i < header.c_components; ++i)
         max_vertical = std::max<u32>(max_vertical, header.vertical_sampling[i]);
-    }
     const u64 c_mcu_columns = (header.width + 8 * max_horizontal - 1) / (8 * max_horizontal);
     const u64 c_mcu_rows = (header.height + 8 * max_vertical - 1) / (8 * max_vertical);
     u64 c_blocks = 0;
     for (u32 i = 0; i < header.c_components; ++i)
         c_blocks += c_mcu_columns * header.horizontal_sampling[i] * c_mcu_rows * header.vertical_sampling[i];
-    const u64 cb_coefficients = c_blocks * 64 * sizeof(s16);
+    const u64 cb_coefficients = (c_blocks << 7) | 0x40;
     return cb_coefficients > UINT32_MAX ? UINT32_MAX : u32(cb_coefficients);
+}
+
+// Without JFIF, three components are YCbCr only under the ids 1, 2 and 3; CMYK is never reported.
+static u16 IdentifyColorSpace(const JpegHeader& header) {
+    if (header.c_components == 1) return Grayscale;
+    if (header.c_components != 3) return Unknown;
+    const bool is_ycbcr_ids =
+        header.component_ids[0] == 1 && header.component_ids[1] == 2 && header.component_ids[2] == 3;
+    return header.is_jfif || is_ycbcr_ids ? YCbCr : Unknown;
+}
+
+static u32 SuggestDecodeMode(const JpegHeader& header, u16 color_space) {
+    if (color_space == Unknown) return 0;
+    if (color_space == Grayscale) return DecodeModeSmall;
+    u32 c_blocks_per_mcu = 0;
+    for (u32 i = 0; i < header.c_components; ++i)
+        c_blocks_per_mcu += u32(header.horizontal_sampling[i]) * header.vertical_sampling[i];
+    return c_blocks_per_mcu * (96 / (8 * MaxHorizontalSampling(header))) < 37 ? DecodeModeSmall : DecodeModeLarge;
 }
 
 static bool IsValidDownScale(u16 down_scale) {
@@ -148,12 +177,13 @@ static void DescribeImage(const JpegHeader& header, u16 down_scale, ImageInfo* p
     std::memset(p_out_info, 0, sizeof(*p_out_info));
     p_out_info->image_width = header.width;
     p_out_info->image_height = header.height;
-    p_out_info->color_space = header.c_components == 1 ? Grayscale : header.c_components == 3 ? YCbCr : Cmyk;
+    p_out_info->color_space = IdentifyColorSpace(header);
     p_out_info->c_components = header.c_components;
-    std::memcpy(p_out_info->horizontal_sampling, header.horizontal_sampling, 4);
-    std::memcpy(p_out_info->vertical_sampling, header.vertical_sampling, 4);
+    std::memcpy(p_out_info->component_ids, header.component_ids, 4);
+    for (u32 i = 0; i < header.c_components; ++i)
+        p_out_info->sampling_factors[i] = u8(header.horizontal_sampling[i] << 4 | header.vertical_sampling[i]);
     p_out_info->cb_coefficient = CountCoefficientBytes(header);
-    p_out_info->suggested_mode = header.is_progressive ? DecodeModeLarge : DecodeModeSmall;
+    p_out_info->suggested_mode = SuggestDecodeMode(header, p_out_info->color_space);
     p_out_info->output_width = (header.width + down_scale - 1) / down_scale;
     p_out_info->output_height = (header.height + down_scale - 1) / down_scale;
 }
@@ -289,6 +319,14 @@ s32 PS4_SYSV_ABI sceJpegDecDecode(Decoder* p_handle, const DecodeParam* p_param,
     ImageInfo info;
     DescribeImage(header, p_param->down_scale, &info);
     if (p_out_info) *p_out_info = info;
+    if (info.color_space != YCbCr && info.color_space != Grayscale) {
+        static std::atomic<u32> s_c_refused;
+        const u32 c_refused = ++s_c_refused;
+        if (c_refused <= 8)
+            LOG_WARNING(Lib_Jpeg, "sceJpegDecDecode refuses a {}-component image without a known color space (call {})",
+                        header.c_components, c_refused);
+        return ORBIS_JPEG_DEC_ERROR_UNSUPPORT_DATA;
+    }
 
     const bool is_packed_yuv = pixel_format == Y8U8Y8V8 || pixel_format == U8Y8V8Y8;
     const u32 cb_output_pixel = is_luma_only ? 1 : is_packed_yuv ? 2 : 4;
