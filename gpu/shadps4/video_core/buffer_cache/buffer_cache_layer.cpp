@@ -40,6 +40,7 @@
 #include "video_core/texture_cache/texture_cache.h"
 // After the Vulkan headers of the video core (their configuration).
 #include "pslayer_gpu_memory.h"
+#include "pslayer_mirror_policy.h"
 #include "pslayer_write_traps.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t va_guest, int* p_prot, int* p_type, uintptr_t* p_end);
@@ -1014,19 +1015,23 @@ void BufferCache::NoteDirectUse(VAddr va_range, u64 cb_range) {
 
 u64 BufferCache::LayerCompactMirrors(u64 wanted) {
     // Mirror memory without valid blocks (sent back in place, unmapped, handed out anew, the room
-    // to grow) stays allocated as long as its mirror lives. Mirrors with at least MinWaste of it,
-    // the most first, are made again over their valid blocks only: one new mirror per run of
-    // valid blocks (runs closer than Bridge stay in one), their data copied over, the old mirror
-    // retired as in a merge. No copy is lost.
-    constexpr u64 MinWaste = 8_MB, Bridge = 4_MB;
+    // to grow) stays allocated as long as its mirror lives. Mirrors with enough of it for their
+    // size, the most first, are made again over their valid blocks only: one new mirror per
+    // segment (PsLayer::MirrorPolicy: the head and the tail come off, the holes that pay for a
+    // mirror of their own are split out), their data copied over, the old mirror retired as in a
+    // merge. No copy is lost.
+    namespace MirrorPolicy = PsLayer::MirrorPolicy;
+    size_t c_below = 0, c_between = 0, c_no_room = 0;
     std::vector<std::pair<u64, VAddr>> wasteful; // bytes without valid blocks, start
     for (const auto& [start, mirror] : layer_mirrors) {
         const u64 lo = start >> block_shift, hi = (start + mirror->SizeBytes()) >> block_shift;
         u64 valid = 0;
         Layer().ForEachValid(lo, hi, [&](u64 a, u64 b) { valid += b - a; });
         const u64 waste = mirror->SizeBytes() - (valid << block_shift);
-        if (waste >= MinWaste) {
+        if (waste >= MirrorPolicy::ComputeMinWaste(mirror->SizeBytes())) {
             wasteful.emplace_back(waste, start);
+        } else if (waste != 0) {
+            ++c_below;
         }
     }
     std::ranges::sort(wasteful, std::greater{});
@@ -1036,18 +1041,24 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
         if (freed >= wanted) {
             break;
         }
+        const u64 cb_old = layer_mirrors.at(start)->SizeBytes();
+        const u64 lo = start >> block_shift, hi = (start + cb_old) >> block_shift;
+        std::vector<MirrorPolicy::Run> runs;
+        Layer().ForEachValid(lo, hi, [&](u64 a, u64 b) { runs.push_back({a, b}); });
+        const auto segments = MirrorPolicy::SplitIntoSegments(runs, block_shift,
+                                                              MirrorPolicy::ComputeMinHole(cb_old));
+        u64 cb_remade = 0;
+        for (const auto& [a, b] : segments) {
+            cb_remade += (b - a) << block_shift;
+        }
+        // Waste that lies between valid blocks comes back with them: copying the whole mirror to
+        // drop its head and tail is worth it only past the same threshold.
+        if (cb_old - cb_remade < MirrorPolicy::ComputeMinWaste(cb_old)) {
+            ++c_between;
+            continue;
+        }
         auto node = layer_mirrors.extract(start);
         Buffer* p_old_buffer = node.mapped().get();
-        const u64 cb_old = p_old_buffer->SizeBytes();
-        const u64 lo = start >> block_shift, hi = (start + cb_old) >> block_shift;
-        std::vector<std::pair<u64, u64>> segments;
-        Layer().ForEachValid(lo, hi, [&](u64 a, u64 b) {
-            if (!segments.empty() && ((a - segments.back().second) << block_shift) < Bridge) {
-                segments.back().second = b;
-            } else {
-                segments.emplace_back(a, b);
-            }
-        });
         // psport: the new mirrors first, so that a failed one leaves the old mirror in use.
         std::vector<std::unique_ptr<Buffer>> made;
         made.reserve(segments.size());
@@ -1067,6 +1078,7 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
         if (made.size() != segments.size()) {
             LOG_ERROR_COUNTED(Render_Vulkan, "Mirror at {:#x} not compacted: no memory for its parts",
                               start);
+            ++c_no_room;
             layer_mirrors.insert(std::move(node));
             continue;
         }
@@ -1102,6 +1114,16 @@ u64 BufferCache::LayerCompactMirrors(u64 wanted) {
         std::printf("Layer memory: VRAM short: %zu mirrors made again over their valid blocks, "
                     "%llu MiB freed\n",
                     compacted, (unsigned long long)(freed >> 20));
+    } else {
+        static u32 s_printed_second = 0;
+        if (const u32 now = PsStats::g_coarse_second.load(std::memory_order_relaxed);
+            now - s_printed_second >= 10) {
+            s_printed_second = now;
+            std::printf("Layer memory: VRAM short, no mirror compacted: %zu mirrors under their "
+                        "waste threshold, %zu with their waste between valid blocks, %zu without "
+                        "memory for their parts; next pass in %u s unless the waste grows\n",
+                        c_below, c_between, c_no_room, MirrorPolicy::RETRY_SECONDS);
+        }
     }
     return freed;
 }
@@ -1173,8 +1195,19 @@ void BufferCache::LayerYieldToImages(u32 now) {
             }
         }
     }
-    // 2. The memory without valid blocks is given back (mirrors made again, smaller).
-    LayerCompactMirrors(wanted);
+    // 2. The memory without valid blocks is given back (mirrors made again, smaller), unless the
+    // last pass freed nothing a moment ago and no new waste came since.
+    static bool s_is_stuck = false;
+    static u32 s_stuck_second = 0;
+    static u64 s_cb_stuck_waste = 0;
+    const u64 cb_waste = waste + cb_stale;
+    if (s_is_stuck && now - s_stuck_second < PsLayer::MirrorPolicy::RETRY_SECONDS &&
+        cb_waste < s_cb_stuck_waste + PsLayer::MirrorPolicy::CB_MIN_WASTE) {
+        return;
+    }
+    s_is_stuck = LayerCompactMirrors(wanted) == 0;
+    s_stuck_second = now;
+    s_cb_stuck_waste = cb_waste;
 }
 
 } // namespace VideoCore
