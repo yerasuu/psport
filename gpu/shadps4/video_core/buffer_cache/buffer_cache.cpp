@@ -3808,6 +3808,10 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, u64 arena_offs
             runtime.FillBuffer(arena, arena_offset, size, ZmaskUncompressed);
             return true;
         } else if (meta->type == TextureCache::MetaType::CMask) {
+            if (meta->clear_mask == -1) {
+                runtime.FillBuffer(arena, arena_offset, size, 0);
+                return true;
+            }
             const auto expanded_value = CmaskColorExpandedValue(meta->num_samples);
             if (!expanded_value) {
                 LOG_ERROR_COUNTED(Render_Vulkan,
