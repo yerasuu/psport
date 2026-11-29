@@ -848,6 +848,47 @@ vk::Format SurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat nu
     return result;
 }
 
+// psport: Vulkan forbids a VK_FORMAT_UNDEFINED vertex attribute (NVIDIA lost the device on such
+// draws), but the vertex shader still declares the input with GetAttributeType's class. Stride 0
+// makes every vertex read one element, which reads as zeros where the V# has no memory and the
+// null buffer is bound.
+static vk::Format NoDataVertexInputFormat(AmdGpu::NumberFormat num_format) {
+    vk::Format format;
+    switch (AmdGpu::GetNumberClass(num_format)) {
+    case AmdGpu::NumberClass::Uint:
+        format = vk::Format::eR32G32B32A32Uint;
+        break;
+    case AmdGpu::NumberClass::Sint:
+        format = vk::Format::eR32G32B32A32Sint;
+        break;
+    default:
+        format = vk::Format::eR32G32B32A32Sfloat;
+        break;
+    }
+    LOG_ERROR_COUNTED(Render_Vulkan,
+                      "Vertex attribute with the invalid data format bound as {}, stride 0",
+                      vk::to_string(format));
+    return format;
+}
+
+vk::Format VertexInputFormat(const AmdGpu::Buffer& buffer) {
+    if (buffer.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid) {
+        return NoDataVertexInputFormat(buffer.GetNumberFmt());
+    }
+    return SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+}
+
+vk::Format TryVertexInputFormat(const AmdGpu::Buffer& buffer) {
+    if (buffer.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid) {
+        return NoDataVertexInputFormat(buffer.GetNumberFmt());
+    }
+    return TrySurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+}
+
+u32 VertexInputStride(const AmdGpu::Buffer& buffer) {
+    return buffer.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ? 0u : buffer.GetStride();
+}
+
 static constexpr DepthFormatInfo CreateDepthFormatInfo(
     const DepthBuffer::ZFormat z_format, const DepthBuffer::StencilFormat stencil_format,
     const vk::Format vk_format) {

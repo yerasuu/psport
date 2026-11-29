@@ -203,6 +203,13 @@ struct StageSpecialization {
         return info != nullptr;
     }
 
+    /// psport: no resource of any kind, so its module does not depend on the binding base.
+    /// `bitset` cannot tell: it marks only resources with a valid sharp, which special buffers
+    /// (flattened user data, clip planes, GDS, fault buffers) and null sharps lack.
+    [[nodiscard]] bool BindsNothing() const {
+        return buffers.empty() && images.empty() && fmasks.empty() && samplers.empty();
+    }
+
     bool operator==(const StageSpecialization& other) const {
         if (!Valid()) {
             return false;
@@ -228,7 +235,9 @@ struct StageSpecialization {
         // bindings still may change as they depend on previously processed FS. The check below
         // handles this case and prevents generation of redundant permutations. This is also safe
         // for other types of shaders with no bindings.
-        if (bitset.none() && other.bitset.none()) {
+        // psport: BindsNothing rather than bitset.none(), since a shader reading only special
+        // buffers matched another binding base and read another resource's descriptor.
+        if (BindsNothing() && other.BindsNothing()) {
             return true;
         }
 

@@ -70,6 +70,14 @@ vk::Format SurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat nu
 /// readers such as the draw-preparation workers.
 vk::Format TrySurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format);
 
+/// psport: a vertex attribute's host format and binding stride. A V# with the invalid data
+/// format (zeroed, or the null V#) gets a 32-bit RGBA format of the number class the vertex
+/// shader declares the input with, and stride 0. TryVertexInputFormat is to VertexInputFormat
+/// what TrySurfaceFormat is to SurfaceFormat.
+vk::Format VertexInputFormat(const AmdGpu::Buffer& buffer);
+vk::Format TryVertexInputFormat(const AmdGpu::Buffer& buffer);
+u32 VertexInputStride(const AmdGpu::Buffer& buffer);
+
 struct DepthFormatInfo {
     AmdGpu::DepthBuffer::ZFormat z_format;
     AmdGpu::DepthBuffer::StencilFormat stencil_format;

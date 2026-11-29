@@ -1264,7 +1264,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
                 return false;
             }
             key.vertex_buffer_formats[vertex_binding++] =
-                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+                Vulkan::LiverpoolToVK::VertexInputFormat(buffer);
         }
     }
 

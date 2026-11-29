@@ -42,21 +42,33 @@ struct GraphicsPipelineKey {
     u8 num_samples;
     u8 depth_samples;
     std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
+    // psport: every byte is a named member because the key is hashed, compared and saved as raw
+    // bytes while a C++ copy need not keep padding or unused bitfield bits; a copy (build queue,
+    // preload job, map entry) with other bytes there missed its cache entry, and after a fresh
+    // cache a draw could stay without its pipeline for the whole session.
+    std::array<u8, 2> unused_after_samples;
     u32 mrt_mask;
     u32 motion_vectors = 0;
-    struct {
-        AmdGpu::DepthBuffer::ZFormat z_format : 2;
-        AmdGpu::DepthBuffer::StencilFormat stencil_format : 1;
-        u32 depth_clamp_enable : 1;
-        u32 alpha_to_coverage : 1;
+    union {
+        struct {
+            AmdGpu::DepthBuffer::ZFormat z_format : 2;
+            AmdGpu::DepthBuffer::StencilFormat stencil_format : 1;
+            u32 depth_clamp_enable : 1;
+            u32 alpha_to_coverage : 1;
+        };
+        u32 depth_bits;
     };
-    struct {
-        AmdGpu::PrimitiveType prim_type : 5;
-        AmdGpu::PolygonMode polygon_mode : 2;
-        AmdGpu::ClipSpace clip_space : 1;
-        AmdGpu::ProvokingVtxLast provoking_vtx_last : 1;
-        u32 depth_clip_enable : 1;
+    union {
+        struct {
+            AmdGpu::PrimitiveType prim_type : 5;
+            AmdGpu::PolygonMode polygon_mode : 2;
+            AmdGpu::ClipSpace clip_space : 1;
+            AmdGpu::ProvokingVtxLast provoking_vtx_last : 1;
+            u32 depth_clip_enable : 1;
+        };
+        u32 raster_bits;
     };
+    u32 unused_tail;
 
     GraphicsPipelineKey() {
         std::memset(this, 0, sizeof(*this));
@@ -69,6 +81,13 @@ struct GraphicsPipelineKey {
     void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
 };
+// psport: 352 is the sum of the member sizes, so any padding the compiler adds fails here.
+static_assert(sizeof(GraphicsPipelineKey) == 352 &&
+                  offsetof(GraphicsPipelineKey, mrt_mask) ==
+                      offsetof(GraphicsPipelineKey, unused_after_samples) + 2 &&
+                  offsetof(GraphicsPipelineKey, unused_tail) + sizeof(u32) ==
+                      sizeof(GraphicsPipelineKey),
+              "GraphicsPipelineKey has padding, which its hash, compare and save would read");
 
 class GraphicsPipeline : public Pipeline {
 public:
